@@ -17,11 +17,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Relicensed the project from AGPL-3.0-only to MIT
+- Updated `nucleation` to 0.2.18, the MIT-licensed release line
 - Standardized on Bun as the package manager
 - Updated package.json with repository metadata and keywords
 
 ### Removed
 
+- Unused GPL-licensed `gzip-js` dependency
 - Old `.tgz` package files from the repository
 
 ## [1.1.17] - 2025-01-14

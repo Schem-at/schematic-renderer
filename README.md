@@ -814,4 +814,4 @@ See [CONTRIBUTING.md](./CONTRIBUTING.md) for guidelines on how to contribute to 
 
 ## License
 
-This project is licensed under the GNU Affero General Public License v3.0.
+This project is licensed under the [MIT License](./LICENSE).

@@ -110,4 +110,4 @@ When reporting issues, please include:
 
 ## License
 
-By contributing to this project, you agree that your contributions will be licensed under the AGPL-3.0-only license.
+By contributing to this project, you agree that your contributions will be licensed under the [MIT License](./LICENSE).
