@@ -3,6 +3,7 @@ name = "mesh_builder_wasm"
 version = "0.1.0"
 edition = "2021"
 authors = ["Harrison"]
+license = "MIT"
 description = "High-performance WASM mesh builder for voxel geometry merging"
 
 [lib]
