@@ -6,16 +6,18 @@ A powerful, high-performance 3D rendering library for Minecraft schematics (.sch
 
 ## Features
 
-- **High-Performance Rendering**: Uses Rust/WASM and multi-threaded Web Workers for fast mesh generation.
-- **Easy Integration**: Single-file UMD build with bundled WASM and Workers - just drop it in!
+- **High-Performance Rendering**: Uses Rust/WASM and multi-threaded Web Workers for fast mesh generation with single-pass chunk + seam apron extraction and optional greedy meshing.
+- **Fast Live Updates**: Incremental dirty-chunk re-meshing (`applyBlockDeltas`) and delta palette appends update only touched 16³ chunks with zero flicker.
+- **Lightweight Core Bundle**: Core ES entry is ~1.57 MB (~400 KB gzip), with heavy entity models (`models.json`), post-processing, and exporters lazy-loaded on demand.
 - **Zero-Copy Data Transfer**: Utilizes SharedArrayBuffer (when available) for instant data passing between threads.
 - **Resource Pack Support**: Load standard Minecraft resource packs (.zip) with automatic texture atlas generation.
 - **Interactive Controls**: Orbit, fly, and creative camera modes with smooth transitions.
 - **First-Person Fly Mode**: WASD + mouse navigation with pointer lock for immersive exploration.
 - **Enhanced Isometric Mode**: True isometric projection with smart framing, customizable angles, and optimized SSAO.
 - **Schematic Slicing**: Real-time rendering bounds for inspecting schematic interiors.
-- **Simulation**: Optional redstone/mechanism simulation support (powered by Nucleation).
-- **Advanced Rendering**: Adaptive SSAO (automatically adjusts for camera mode), SMAA, and Gamma Correction.
+- **Vanilla-Accurate Redstone Simulation (`mc-tick`)**: Powered by Nucleation's `TickSimulation` with cursor-based delta streaming, smooth 60 FPS moving piston & entity interpolation, conduction traces, update heatmaps, and timeline recording.
+- **Visual Schematic Diffs (`DiffViewer`)**: Compare schematics with cutaway/slab clipping, before/after crossfade, and structural fingerprints.
+- **Advanced Rendering**: Adaptive SSAO (automatically adjusts for camera mode), SMAA, Gamma Correction, and Tilt-Shift.
 - **Unified Sidebar UI**: Tabbed settings panel with fully configurable keyboard shortcuts (modifier keys by default).
 - **Customizable Keyboard Shortcuts**: All shortcuts require modifier keys and can be configured, rebound, or disabled.
 
@@ -27,7 +29,7 @@ The easiest way to use the renderer is to include the UMD build directly. This f
 
 ```html
 <!-- Three.js is required -->
-<script src="https://unpkg.com/three@0.160.0/build/three.min.js"></script>
+<script src="https://unpkg.com/three@0.184.0/build/three.min.js"></script>
 
 <!-- Schematic Renderer -->
 <script src="dist/schematic-renderer.umd.js"></script>
@@ -92,7 +94,7 @@ new SchematicRenderer(
 		<script type="importmap">
 			{
 				"imports": {
-					"three": "https://unpkg.com/three@0.181.2/build/three.module.js"
+					"three": "https://unpkg.com/three@0.184.0/build/three.module.js"
 				}
 			}
 		</script>
@@ -101,7 +103,7 @@ new SchematicRenderer(
 		<canvas id="canvas"></canvas>
 
 		<script type="module">
-			import { SchematicRenderer } from "https://unpkg.com/schematic-renderer@1.1.23/dist/schematic-renderer.es.js";
+			import { SchematicRenderer } from "schematic-renderer";
 
 			const canvas = document.getElementById("canvas");
 
@@ -722,36 +724,120 @@ document.addEventListener("livewire:navigating", () => renderer?.suspend());
 The same shape works for Turbo (`turbo:load` / `turbo:before-render`) or any SPA router
 only the event names change.
 
+## Redstone Simulation (`mc-tick`)
+
+Built-in redstone, piston, and entity simulation is powered by Nucleation's vanilla-accurate
+`TickSimulation` (`mc-tick`) engine. Live ticks drain only changed blocks via cursor-based
+delta streaming (`changesJsonFrom`), patching only the dirty 16³ chunks while rendering
+smooth 60 FPS moving piston strokes and live item/minecart entities via `SimulationVisualsOverlay`.
+
+### Quick Start
+
+```javascript
+import { SchematicRenderer, SimulationManager } from "schematic-renderer";
+
+const renderer = new SchematicRenderer(canvas, schematics, packs, {
+	enableInteraction: true,
+	simulationOptions: {
+		enableSimulation: true,
+		autoTickSpeed: 20, // 20 TPS (Minecraft default)
+	},
+});
+
+// Initialize simulation on the loaded schematic
+const schematicObj = renderer.schematicManager.getFirstSchematic();
+
+// Optional: warn if the file is missing block-entity NBT (e.g. comparators/containers)
+const audit = SimulationManager.auditBlockEntities(schematicObj.schematicWrapper);
+if (audit.missing_total > 0) console.warn(audit.summary);
+
+await renderer.simulationManager.initializeSimulation(schematicObj.schematicWrapper, {
+	syncMode: "synced", // "synced" | "headless" | "io-only"
+	settleMode: "InWorld", // "InWorld" | "Placement" | "Quiet"
+	recordUpdates: true, // enable redstone update heatmap telemetry
+	// rngSeed: 12345n, // optional deterministic java.util.Random seed
+});
+
+// Step manually or run live at 20 TPS
+renderer.simulationManager.tick(1);
+renderer.startAutoTick();
+
+// Click/trigger a lever, button, or note block at schematic coordinates
+await renderer.simulationManager.interactWithBlock(4, 1, 2);
+
+// Run until quiescent, or restore initial checkpoint
+renderer.simulationManager.runUntilQuiescent(1000);
+renderer.simulationManager.reset();
+```
+
+### Diagnostics, Heatmaps & Timeline Recording
+
+```javascript
+// Inspect why a block is powered or unpowered
+const trace = renderer.getConductionTrace(4, 1, 2);
+
+// Render an instanced redstone update heatmap for ticks [0, current)
+renderer.showSimulationUpdateHeatmap(0);
+renderer.clearSimulationUpdateHeatmap();
+
+// Static structural analysis (adhesion groups, piston/observer graph)
+const graph = renderer.simulationManager.getMachineGraph();
+
+// Record a timeline span for cycle detection or animated-GLB export
+renderer.simulationManager.startTimelineRecording();
+renderer.simulationManager.tick(40);
+renderer.simulationManager.stopTimelineRecording();
+const activity = renderer.simulationManager.getTimelineActivity();
+const cycles = renderer.simulationManager.getTimelineCycles();
+const animJson = renderer.simulationManager.exportAnimationTimeline(0, 40, 50);
+```
+
 ## Schematic Diff
 
 The diff engine (powered by Nucleation) compares two schematics and classifies every
-change into four buckets **added**, **removed**, **changed** (same position, different
-block), and **swapped** (block pairs that exchanged places). Each bucket comes back as a
-`SchematicWrapper`, so you can count it, inspect it, or load it straight into a renderer
-to visualize the change.
+change into four buckets — **added**, **removed**, **changed** (same position, different
+block state), and **swapped** (different block type). Each bucket comes back as a
+`Schematic`, so you can count it, inspect it, or load it straight into a renderer.
+
+### Using `DiffViewer`
+
+For an interactive textured diff with cutaway/slab clipping and before/after crossfade:
 
 ```javascript
-import { SchematicWrapper } from "nucleation";
+import { DiffViewer } from "schematic-renderer";
 
-const before = new SchematicWrapper();
-before.from_data(new Uint8Array(beforeArrayBuffer));
+const viewer = new DiffViewer(canvas, {
+	resourcePacks: {
+		vanilla: () => fetch("/pack.zip").then((r) => r.blob()),
+	},
+	onStats: (stats) => console.log(stats),
+});
 
-const after = new SchematicWrapper();
-after.from_data(new Uint8Array(afterArrayBuffer));
+const stats = await viewer.loadDiff(beforeBytes, afterBytes, "structural");
+viewer.setMode("slab"); // "single" | "slab"
+viewer.setViewMode("cutaway"); // "cutaway" | "beforeafter"
+```
 
-// diff(other, preset, options) → DiffWrapper
-const diff = before.diff(after, "structural", {});
+### Low-Level Diff & Fingerprint API
+
+```javascript
+import { Diff, Fingerprint, Schematic } from "schematic-renderer";
+
+const before = Schematic.fromData(new Uint8Array(beforeArrayBuffer));
+const after = Schematic.fromData(new Uint8Array(afterArrayBuffer));
+
+const diff = Diff.compute(before, after, "structural");
 
 // Metrics
-console.log(diff.distance); // total weighted edit distance (0 = identical)
-console.log(diff.support); // 0..1, fraction of cells explained by the alignment
+console.log(Number(diff.distance())); // total weighted edit distance (0 = identical)
+console.log(diff.support()); // 0..1, fraction of cells explained by the alignment
 
-// Each bucket is a SchematicWrapper of just those blocks
+// Each bucket is a Schematic of just those blocks
 const added = diff.added();
 const removed = diff.removed();
 const changed = diff.changed();
 const swapped = diff.swapped();
-console.log(added.get_block_count(), removed.get_block_count());
+console.log(added.blockCount(), removed.blockCount());
 ```
 
 ### Presets
@@ -767,18 +853,18 @@ state / redstone wiring counts as a change):
 
 ### Fingerprints
 
-`wrapper.fingerprint(preset)` returns a stable string hash of a schematic under a given
-preset, handy for deduplication or quick equality checks without a full diff:
+`Fingerprint.compute(schematic, preset)` returns a stable string hash of a schematic under
+a given preset, handy for deduplication or quick equality checks without a full diff:
 
 ```javascript
-if (a.fingerprint("structural") === b.fingerprint("structural")) {
+if (Fingerprint.compute(a, "structural") === Fingerprint.compute(b, "structural")) {
 	// structurally identical
 }
 ```
 
 ### Visualizing a diff
 
-Because each bucket is a `SchematicWrapper`, you can render it like any schematic load
+Because each bucket is a `Schematic`, you can render it like any schematic — load
 `added`/`removed`/`changed`/`swapped` into separate renderers (ideally sharing one
 [`SchematicRendererContext`](#shared-renderer-multiple-instances)) to show the change
 side by side. A complete interactive example (drag-and-drop a before/after pair, with the
@@ -801,10 +887,11 @@ bun run dev
 # Build for production (outputs to /dist)
 bun run build
 
-# Run tests
-bun run test
+# Run tests once
+bun run test:run
 
-# Run linting
+# Run typechecking & linting
+bun run typecheck
 bun run lint
 ```
 
