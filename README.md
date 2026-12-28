@@ -4,7 +4,7 @@ A powerful, high-performance 3D rendering library for Minecraft schematics (.sch
 
 ![Schematic Renderer Demo](./docs/media/hero.gif)
 
-_930,934-block schematic rendered in real time with WASM worker meshing, HDRI daylight, SSAO, and SMAA._
+_Procedurally generated Minecraft sanctuary rendered in real time with WASM worker meshing, HDRI daylight, SSAO, and SMAA._
 
 ## Features
 
