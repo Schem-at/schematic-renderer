@@ -99,10 +99,10 @@ async function createInsignTestSchematic(renderer: SchematicRenderer, name: stri
     const circuit = CIRCUITS[circuitType];
     console.log(`[Insign] Building ${circuit.name} circuit with SchematicBuilder...`);
 
-    const { SchematicBuilderWrapper } = await import("../../../src/nucleationExports");
+    const { SchematicBuilder } = await import("../../../src/nucleationExports");
 
     // Build the schematic from template
-    const builder = SchematicBuilderWrapper.fromTemplate(circuit.template);
+    const builder = SchematicBuilder.fromTemplate(circuit.template);
     const builtSchematic = builder.build();
 
     // Load the schematic directly into the manager
@@ -730,14 +730,15 @@ async function runSimulation() {
     console.log('[Simulation] Using schematic:', schematic.name);
 
     // Import TypedCircuitExecutor and ExecutionMode from nucleation
-    const { TypedCircuitExecutorWrapper, ExecutionModeWrapper } = await import('../../../src/nucleationExports');
+    const { TypedCircuitExecutor, ExecutionMode } = await import('../../../src/nucleationExports');
 
     // Debug: Check if signs can be extracted
-    const signs = schematic.schematicWrapper.extractSigns();
+    const signs = JSON.parse(schematic.schematicWrapper.extractSignsJson());
     console.log('[Simulation] Extracted signs:', signs);
     console.log('[Simulation] Sign details:');
     for (const sign of signs) {
-      console.log(`  [${sign.pos[0]}, ${sign.pos[1]}, ${sign.pos[2]}]: ${sign.text.replace(/\n/g, ' | ')}`);
+      const signText = Array.isArray(sign.text) ? sign.text.join(' | ') : String(sign.text).replace(/\n/g, ' | ');
+      console.log(`  [${sign.pos[0]}, ${sign.pos[1]}, ${sign.pos[2]}]: ${signText}`);
     }
 
     if (!signs || signs.length === 0) {
@@ -759,7 +760,7 @@ async function runSimulation() {
     console.log('[Simulation] Creating TypedCircuitExecutor from Insign...');
     let executor;
     try {
-      executor = TypedCircuitExecutorWrapper.fromInsign(schematic.schematicWrapper);
+      executor = TypedCircuitExecutor.fromInsign(schematic.schematicWrapper);
       console.log('[Simulation] Created TypedCircuitExecutor from Insign');
     } catch (err) {
       console.error('[Simulation] fromInsign error:', err);
@@ -785,12 +786,15 @@ async function runSimulation() {
 
     // Create execution mode (run for fixed number of ticks with generous headroom)
     // Using a high tick count to ensure full propagation
-    const executionMode = ExecutionModeWrapper.fixedTicks(50);
+    const executionMode = ExecutionMode.fixedTicks(50);
     console.log('[Simulation] Using fixedTicks execution mode (50 ticks)');
 
-    // Execute - pass inputs as object and execution mode
-    const executionResult = executor.execute(inputs, executionMode);
-    const outputs = executionResult.outputs;
+    // Execute - pass inputs as JSON string and execution mode
+    const executionResult = JSON.parse(executor.execute(JSON.stringify(inputs), executionMode));
+    const outputs: Record<string, any> = {};
+    for (const [k, v] of Object.entries(executionResult.outputs ?? {})) {
+      outputs[k] = v && typeof v === 'object' && 'value' in (v as any) ? (v as any).value : v;
+    }
 
     console.log('[Simulation] Execution completed');
     console.log('[Simulation] Outputs:', outputs);
@@ -821,7 +825,8 @@ async function runSimulation() {
       console.log('[Simulation] Syncing simulation state to renderer...');
 
       // Debug: Check a sample block state BEFORE syncing
-      const dimensions = schematic.schematicWrapper.get_dimensions();
+      const dims = schematic.schematicWrapper.dimensions();
+      const dimensions = [dims.x, dims.y, dims.z];
       console.log('[Simulation] Schematic dimensions:', dimensions);
 
       // Sample a few blocks to see their state before sync
@@ -829,10 +834,12 @@ async function runSimulation() {
       for (let y = 0; y < Math.min(5, dimensions[1]); y++) {
         for (let z = 0; z < Math.min(5, dimensions[2]); z++) {
           for (let x = 0; x < Math.min(5, dimensions[0]); x++) {
-            const blockString = schematic.schematicWrapper.get_block_string(x, y, z);
-            if (blockString && !blockString.includes('air')) {
-              console.log(`  [${x},${y},${z}] = ${blockString}`);
-            }
+            try {
+              const blockString = schematic.schematicWrapper.getBlockString(x, y, z);
+              if (blockString && !blockString.includes('air')) {
+                console.log(`  [${x},${y},${z}] = ${blockString}`);
+              }
+            } catch { /* out of bounds */ }
           }
         }
       }
@@ -847,10 +854,12 @@ async function runSimulation() {
       for (let y = 0; y < Math.min(5, dimensions[1]); y++) {
         for (let z = 0; z < Math.min(5, dimensions[2]); z++) {
           for (let x = 0; x < Math.min(5, dimensions[0]); x++) {
-            const blockString = updatedSchematic.get_block_string(x, y, z);
-            if (blockString && !blockString.includes('air')) {
-              console.log(`  [${x},${y},${z}] = ${blockString}`);
-            }
+            try {
+              const blockString = updatedSchematic.getBlockString(x, y, z);
+              if (blockString && !blockString.includes('air')) {
+                console.log(`  [${x},${y},${z}] = ${blockString}`);
+              }
+            } catch { /* out of bounds */ }
           }
         }
       }
@@ -991,10 +1000,10 @@ async function buildFromTemplate() {
     buildFromTemplateBtn.disabled = true;
     buildFromTemplateBtn.textContent = '⏳ Building...';
 
-    const { SchematicBuilderWrapper } = await import("../../../src/nucleationExports");
+    const { SchematicBuilder } = await import("../../../src/nucleationExports");
 
     // Build the schematic from template
-    const builder = SchematicBuilderWrapper.fromTemplate(template);
+    const builder = SchematicBuilder.fromTemplate(template);
     const builtSchematic = builder.build();
 
     // Clear old IO highlights

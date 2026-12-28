@@ -1,6 +1,16 @@
 import * as THREE from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
-import models from "./models.json";
+
+let modelsPromise: Promise<Record<string, string>> | null = null;
+function loadEntityModels(): Promise<Record<string, string>> {
+	if (!modelsPromise) {
+		modelsPromise = import("./models.json").then(
+			(mod) =>
+				((mod as { default?: Record<string, string> }).default ?? mod) as Record<string, string>
+		);
+	}
+	return modelsPromise;
+}
 
 export class EntityRenderer {
 	private debug: boolean = false;
@@ -21,15 +31,18 @@ export class EntityRenderer {
 			return this.modelCache.get(entityName)!.clone();
 		}
 
+		// Lazily load entity model dictionary (keeps ~9.6 MB out of the initial ES bundle)
+		const models = await loadEntityModels();
+
 		// Check if the model exists
-		if (!(models as Record<string, string>)[entityName]) {
+		if (!models[entityName]) {
 			console.warn(`Model for entity "${entityName}" not found`);
 			return null;
 		}
 
 		try {
 			// Get the base64 model data
-			const base64Data = (models as Record<string, string>)[entityName];
+			const base64Data = models[entityName];
 
 			// Convert base64 to binary data
 			const binaryString = atob(base64Data);

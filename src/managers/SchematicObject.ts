@@ -1,15 +1,34 @@
 // managers/SchematicObject.ts
 import * as THREE from "three";
 import {
-	SchematicWrapper,
-	IoTypeWrapper,
-	LayoutFunctionWrapper,
-	ExecutionModeWrapper,
-	BlockPosition,
-	DefinitionRegionWrapper,
-	CircuitBuilderWrapper,
-	SortStrategyWrapper,
+	CircuitBuilder,
+	DefinitionRegion,
+	ExecutionMode,
+	IoType,
+	LayoutFunction,
+	Schematic,
+	SchematicRegions,
+	SortStrategy,
+	TickSettleMode,
+	TickSimulation,
 } from "../nucleationExports";
+import {
+	AIR_BLOCKS,
+	extractAllNonAirBlocks,
+	extractChunkBlocks,
+	extractMergedPaletteAndChunks,
+	getAllBlockEntities,
+	getBlockNameSafe,
+	getBlockWithPropertiesSafe,
+	getDimensionsTuple,
+	getTightBoundsMaxTuple,
+	getTightBoundsMinTuple,
+	getTightDimensionsTuple,
+	internPaletteEntry,
+	parseBlockStateString,
+	type ChunkBlockData,
+	type PaletteEntry,
+} from "../utils/nucleationHelpers";
 import { WorldMeshBuilder } from "../WorldMeshBuilder";
 import { EventEmitter } from "events";
 import { SceneManager } from "./SceneManager";
@@ -28,7 +47,7 @@ import { EditableRegionHighlight } from "./highlight/EditableRegionHighlight";
 export class SchematicObject extends EventEmitter {
 	// ... existing imports and properties ...
 	public name: string;
-	public schematicWrapper: SchematicWrapper;
+	public schematicWrapper: Schematic;
 	private schematicRenderer: SchematicRenderer;
 	private meshes: THREE.Mesh[] = [];
 
@@ -72,14 +91,19 @@ export class SchematicObject extends EventEmitter {
 
 	private meshesReady: Promise<void>;
 
-	// Cache for dimensions to avoid repeated calls
+	// Cache for dimensions, palette, and per-chunk block maps for O(dirty chunks) live updates
 	private _cachedDimensions: [number, number, number] | null = null;
+	private _currentPalette: PaletteEntry[] = [];
+	private _paletteMap: Map<string, number> = new Map();
+	// Map<"cx,cy,cz", Map<packedLocalIndex, paletteIndex>> for fast delta patching & seam aprons
+	private _chunkBlockStore: Map<string, Map<number, number>> = new Map();
+	private _isDisposed = false;
 	private blockEntitiesMap: Map<string, any> | null = null;
 
 	constructor(
 		schematicRenderer: SchematicRenderer,
 		name: string,
-		schematicWrapper: SchematicWrapper,
+		schematicWrapper: Schematic,
 		properties?: Partial<{
 			position: THREE.Vector3 | number[];
 			rotation: THREE.Euler | number[];
@@ -322,9 +346,24 @@ export class SchematicObject extends EventEmitter {
 	 * Set up manual property watchers instead of using reactive proxy
 	 * This avoids interference with Three.js internal matrix properties
 	 */
-	// Timer is assigned in setupPropertyWatchers and used internally
-	// @ts-expect-error Timer is assigned and used internally for change detection
 	private _propertyWatcherTimer: ReturnType<typeof setTimeout> | null = null;
+
+	/**
+	 * Release internal timers and caches. Called automatically by SchematicManager.removeSchematic().
+	 */
+	public dispose(): void {
+		this._isDisposed = true;
+		if (this._propertyWatcherTimer !== null) {
+			clearTimeout(this._propertyWatcherTimer);
+			this._propertyWatcherTimer = null;
+		}
+		this._chunkBlockStore.clear();
+		this._paletteMap.clear();
+		this._currentPalette = [];
+		this.blockEntitiesMap = null;
+		this.chunkMeshes.clear();
+		this.meshes = [];
+	}
 
 	private setupPropertyWatchers(): void {
 		// Store original values for comparison
@@ -336,6 +375,10 @@ export class SchematicObject extends EventEmitter {
 
 		// Set up property change detection
 		const checkForChanges = () => {
+			if (this._isDisposed) {
+				this._propertyWatcherTimer = null;
+				return;
+			}
 			// Check position
 			if (!this.position.equals(lastPosition)) {
 				lastPosition = this.position.clone();
@@ -385,8 +428,7 @@ export class SchematicObject extends EventEmitter {
 	 */
 	public getDimensions(): [number, number, number] {
 		if (!this._cachedDimensions) {
-			const dimensions = this.schematicWrapper.get_dimensions();
-			this._cachedDimensions = [dimensions[0], dimensions[1], dimensions[2]];
+			this._cachedDimensions = getDimensionsTuple(this.schematicWrapper);
 		}
 		return this._cachedDimensions;
 	}
@@ -396,8 +438,7 @@ export class SchematicObject extends EventEmitter {
 	 * Returns [width, height, length] or [0, 0, 0] if no blocks exist
 	 */
 	public getTightDimensions(): [number, number, number] {
-		const dimensions = this.schematicWrapper.get_tight_dimensions();
-		return [dimensions[0], dimensions[1], dimensions[2]];
+		return getTightDimensionsTuple(this.schematicWrapper);
 	}
 
 	/**
@@ -405,9 +446,7 @@ export class SchematicObject extends EventEmitter {
 	 * Returns null if no non-air blocks have been placed
 	 */
 	public getTightBoundsMin(): [number, number, number] | null {
-		const min = this.schematicWrapper.get_tight_bounds_min();
-		if (!min) return null;
-		return [min[0], min[1], min[2]];
+		return getTightBoundsMinTuple(this.schematicWrapper);
 	}
 
 	/**
@@ -415,9 +454,7 @@ export class SchematicObject extends EventEmitter {
 	 * Returns null if no non-air blocks have been placed
 	 */
 	public getTightBoundsMax(): [number, number, number] | null {
-		const max = this.schematicWrapper.get_tight_bounds_max();
-		if (!max) return null;
-		return [max[0], max[1], max[2]];
+		return getTightBoundsMaxTuple(this.schematicWrapper);
 	}
 
 	/**
@@ -840,29 +877,28 @@ export class SchematicObject extends EventEmitter {
 		const overallStartTime = performance.now();
 		const schematic = schematicObject.schematicWrapper;
 
-		// STEP 1: Initialize pipeline
+		// STEP 1: Extract merged palette and chunks via packed Nucleation bridge
 		this.reportBuildProgress("Initializing pipeline...", 0.05);
 
-		const palettes = this.getPalettes(schematic);
+		performanceMonitor.startOperation("Chunk Iterator Creation");
+		const { palette, paletteMap, chunks, aprons } = extractMergedPaletteAndChunks(
+			schematic,
+			chunkDimensions.chunkWidth,
+			chunkDimensions.chunkHeight,
+			chunkDimensions.chunkLength
+		);
+		this._currentPalette = palette;
+		this._paletteMap = paletteMap;
+		this.populateChunkBlockStore(chunks, chunkDimensions);
+		performanceMonitor.endOperation("Chunk Iterator Creation");
+
 		performanceMonitor.startOperation("Palette Precomputation");
-		await this.worldMeshBuilder.precomputePaletteGeometries(palettes.default);
+		await this.worldMeshBuilder.precomputePaletteGeometries(palette);
 		performanceMonitor.endOperation("Palette Precomputation");
 
 		this.reportBuildProgress("Creating chunk iterator...", 0.1);
 
-		performanceMonitor.startOperation("Chunk Iterator Creation");
-		const iterator = schematic.create_lazy_chunk_iterator(
-			chunkDimensions.chunkWidth,
-			chunkDimensions.chunkHeight,
-			chunkDimensions.chunkLength,
-			"bottom_up",
-			0,
-			0,
-			0
-		);
-		performanceMonitor.endOperation("Chunk Iterator Creation");
-
-		const totalChunks = iterator.total_chunks();
+		const totalChunks = chunks.length;
 
 		if (totalChunks === 0) {
 			this.reportBuildProgress("Schematic build complete (no chunks)", 1.0, 0, 0);
@@ -920,13 +956,14 @@ export class SchematicObject extends EventEmitter {
 				}
 			}
 
-			// Process chunk
+			// Process chunk (with neighbor apron for seamless cross-chunk culling)
 			const chunkMeshes = await this.worldMeshBuilder.getChunkMesh(
 				{
 					blocks: blocks,
 					chunk_x,
 					chunk_y,
 					chunk_z,
+					apronBlocks: aprons.get(`${chunk_x},${chunk_y},${chunk_z}`),
 				},
 				schematicObject,
 				renderingBounds
@@ -962,10 +999,7 @@ export class SchematicObject extends EventEmitter {
 		};
 
 		// Iterate and dispatch tasks
-		while (iterator.has_next()) {
-			const chunkData = iterator.next();
-			if (!chunkData) break;
-
+		for (const chunkData of chunks) {
 			// Wait if concurrency limit reached
 			if (activePromises.length >= CONCURRENCY_LIMIT) {
 				await Promise.race(activePromises);
@@ -1156,25 +1190,19 @@ export class SchematicObject extends EventEmitter {
 		const renderer = this.schematicRenderer.renderManager?.renderer;
 		const schematic = schematicObject.schematicWrapper;
 
-		// Initialize pipeline
-		const palettes = this.getPalettes(schematic);
-		await this.worldMeshBuilder.precomputePaletteGeometries(palettes.default);
-
-		// CRITICAL: Wait for JSZip's async postMessage queue to drain
-		// JSZip uses setImmediate (via postMessage) which continues after await returns
-		await new Promise((resolve) => setTimeout(resolve, 100));
-
-		const iterator = schematic.create_lazy_chunk_iterator(
+		// Initialize pipeline (single-pass chunk + apron extraction)
+		const { palette, paletteMap, chunks, aprons } = extractMergedPaletteAndChunks(
+			schematic,
 			chunkDimensions.chunkWidth,
 			chunkDimensions.chunkHeight,
-			chunkDimensions.chunkLength,
-			"bottom_up",
-			0,
-			0,
-			0
+			chunkDimensions.chunkLength
 		);
+		this._currentPalette = palette;
+		this._paletteMap = paletteMap;
+		this.populateChunkBlockStore(chunks, chunkDimensions);
+		await this.worldMeshBuilder.precomputePaletteGeometries(palette);
 
-		const totalChunks = iterator.total_chunks();
+		const totalChunks = chunks.length;
 
 		if (totalChunks === 0) {
 			this.reportBuildProgress("Schematic build complete (no chunks)", 1.0, 0, 0);
@@ -1198,14 +1226,10 @@ export class SchematicObject extends EventEmitter {
 		return new Promise(async (resolvePromise, rejectPromise) => {
 			try {
 				// PERFORMANCE FIX: Batch all worker calls to avoid per-await event loop overhead
-				// Collect all chunk data first
 				const allChunks: Array<{ chunk_x: number; chunk_y: number; chunk_z: number; blocks: any }> =
 					[];
 
-				while (iterator.has_next()) {
-					const chunkData = iterator.next();
-					if (!chunkData) break;
-
+				for (const chunkData of chunks) {
 					const { chunk_x, chunk_y, chunk_z, blocks } = chunkData;
 
 					// Bounds culling
@@ -1232,10 +1256,11 @@ export class SchematicObject extends EventEmitter {
 					allChunks.push({ chunk_x, chunk_y, chunk_z, blocks });
 				}
 
-				// Build a 1-voxel "apron" of each chunk's neighbours so faces on chunk
-				// seams cull against the adjacent chunk (otherwise internal faces — most
-				// visibly water — show along every boundary).
-				const chunkAprons = this.computeChunkAprons(allChunks, chunkDimensions);
+				// Reuse single-pass aprons when no bounds clipping altered chunk contents;
+				// recompute only when bounds slicing dropped blocks.
+				const chunkAprons = renderingBounds?.enabled
+					? this.computeChunkAprons(allChunks, chunkDimensions)
+					: aprons;
 
 				// Process in batches to avoid overwhelming the worker pool
 				const BATCH_SIZE = 8; // Match worker count
@@ -1449,74 +1474,36 @@ export class SchematicObject extends EventEmitter {
 		const overallStartTime = performance.now();
 		const schematic = schematicObject.schematicWrapper;
 
-		// STEP 1: Initialize pipeline
+		// STEP 1 & 2: Extract palette and chunks via packed Nucleation bridge
 		this.reportBuildProgress("Initializing batched pipeline...", 0.05);
 
-		const palettes = this.getPalettes(schematic);
-		performanceMonitor.startOperation("Palette Precomputation");
-		await this.worldMeshBuilder.precomputePaletteGeometries(palettes.default);
-		performanceMonitor.endOperation("Palette Precomputation");
-
-		// STEP 2: Create chunk iterator
-		this.reportBuildProgress("Creating chunk iterator...", 0.1);
-
 		performanceMonitor.startOperation("Chunk Iterator Creation");
-		const iterator = schematic.create_lazy_chunk_iterator(
+		const { palette, paletteMap, chunks, aprons } = extractMergedPaletteAndChunks(
+			schematic,
 			chunkDimensions.chunkWidth,
 			chunkDimensions.chunkHeight,
-			chunkDimensions.chunkLength,
-			"bottom_up",
-			0,
-			0,
-			0
+			chunkDimensions.chunkLength
 		);
+		this._currentPalette = palette;
+		this._paletteMap = paletteMap;
+		this.populateChunkBlockStore(chunks, chunkDimensions);
 		performanceMonitor.endOperation("Chunk Iterator Creation");
 
-		const totalChunks = iterator.total_chunks();
+		performanceMonitor.startOperation("Palette Precomputation");
+		await this.worldMeshBuilder.precomputePaletteGeometries(palette);
+		performanceMonitor.endOperation("Palette Precomputation");
+
+		const totalChunks = chunks.length;
 
 		if (totalChunks === 0) {
 			this.reportBuildProgress("Schematic build complete (no chunks)", 1.0, 0, 0);
 			return { meshes: [], chunkMap: new Map() };
 		}
 
-		// STEP 3: Collect all chunk data
+		// STEP 3: Collect non-empty chunk data
 		this.reportBuildProgress("Collecting chunk data...", 0.15, totalChunks, 0);
 
-		const allChunks: Array<{
-			blocks: Int32Array;
-			chunk_x: number;
-			chunk_y: number;
-			chunk_z: number;
-		}> = [];
-
-		while (iterator.has_next()) {
-			const chunkData = iterator.next();
-			if (!chunkData || chunkData.blocks.length === 0) continue;
-
-			// Convert blocks to Int32Array
-			const blocks = chunkData.blocks;
-			let blocksArray: Int32Array;
-
-			if (blocks instanceof Int32Array) {
-				blocksArray = blocks;
-			} else {
-				blocksArray = new Int32Array(blocks.length * 4);
-				for (let i = 0; i < blocks.length; i++) {
-					const block = blocks[i];
-					blocksArray[i * 4] = block[0];
-					blocksArray[i * 4 + 1] = block[1];
-					blocksArray[i * 4 + 2] = block[2];
-					blocksArray[i * 4 + 3] = block[3];
-				}
-			}
-
-			allChunks.push({
-				blocks: blocksArray,
-				chunk_x: chunkData.chunk_x,
-				chunk_y: chunkData.chunk_y,
-				chunk_z: chunkData.chunk_z,
-			});
-		}
+		const allChunks = chunks.filter((chunkData) => chunkData.blocks.length > 0);
 
 		// Apply rendering bounds: drop whole chunks that don't intersect, and
 		// filter individual blocks in chunks that overlap the slice. The
@@ -1533,10 +1520,8 @@ export class SchematicObject extends EventEmitter {
 			apronBlocks?: Int32Array;
 		}> = bounds ? this.applyBoundsToChunks(allChunks, bounds, chunkDimensions) : allChunks;
 
-		// Attach each chunk's neighbour "apron" so faces on chunk seams cull against
-		// the adjacent chunk (computed from the bounds-filtered set so it matches what
-		// actually renders). Built once, linear in block count.
-		const chunkAprons = this.computeChunkAprons(chunksToProcess, chunkDimensions);
+		// Reuse single-pass aprons unless renderingBounds sliced individual blocks
+		const chunkAprons = bounds ? this.computeChunkAprons(chunksToProcess, chunkDimensions) : aprons;
 		for (const c of chunksToProcess) {
 			c.apronBlocks = chunkAprons.get(`${c.chunk_x},${c.chunk_y},${c.chunk_z}`);
 		}
@@ -1624,14 +1609,14 @@ export class SchematicObject extends EventEmitter {
 		const overallStartTime = performance.now();
 
 		// Initialize instanced rendering
-		await this.worldMeshBuilder.precomputePaletteGeometries(
-			this.getPalettes(this.schematicWrapper).default
-		);
+		const { palette, blocks } = extractAllNonAirBlocks(this.schematicWrapper);
+		this._currentPalette = palette;
+		await this.worldMeshBuilder.precomputePaletteGeometries(palette);
 
 		this.worldMeshBuilder.enableInstancedRendering(this.group, true);
 
 		// Render entire schematic using instanced rendering
-		await this.worldMeshBuilder.renderSchematicInstanced(schematicObject);
+		await this.worldMeshBuilder.renderSchematicInstanced(schematicObject, blocks);
 
 		const totalTime = performance.now() - overallStartTime;
 
@@ -1888,7 +1873,7 @@ export class SchematicObject extends EventEmitter {
 		performanceMonitor.endOperation(`rebuildMesh-${this.name}`);
 	}
 
-	public getSchematicWrapper(): SchematicWrapper {
+	public getSchematicWrapper(): Schematic {
 		return this.schematicWrapper;
 	}
 
@@ -2027,8 +2012,8 @@ export class SchematicObject extends EventEmitter {
 	 */
 	public getDefinitionRegionNames(): string[] {
 		// First get regions from schematic wrapper metadata
-		const metadataRegions = this.schematicWrapper.getDefinitionRegionNames();
-		return Array.from(metadataRegions);
+		const metadataRegions = JSON.parse(SchematicRegions.namesJson(this.schematicWrapper));
+		return Array.isArray(metadataRegions) ? metadataRegions : [];
 	}
 
 	/**
@@ -2063,11 +2048,11 @@ export class SchematicObject extends EventEmitter {
 			region:
 				| { min: { x: number; y: number; z: number }; max: { x: number; y: number; z: number } }
 				| string
-				| DefinitionRegionWrapper;
+				| DefinitionRegion;
 			signed?: boolean;
 			mode?: "binary" | "signal";
 			blockFilter?: string | string[];
-			sort?: string | SortStrategyWrapper;
+			sort?: string | SortStrategy;
 		}>,
 		outputs: Array<{
 			name: string;
@@ -2075,31 +2060,27 @@ export class SchematicObject extends EventEmitter {
 			region:
 				| { min: { x: number; y: number; z: number }; max: { x: number; y: number; z: number } }
 				| string
-				| DefinitionRegionWrapper;
+				| DefinitionRegion;
 			signed?: boolean;
 			mode?: "binary" | "signal";
 			blockFilter?: string | string[];
-			sort?: string | SortStrategyWrapper;
+			sort?: string | SortStrategy;
 		}>
 	) {
-		// Dynamic import to avoid circular dependencies if any, and access the exported builders
-		// We use the schematicWrapper instance we already have
+		// 1. Build the Circuit using CircuitBuilder
+		const builder = CircuitBuilder.create(this.schematicWrapper);
 
-		// 1. Build the Circuit using CircuitBuilderWrapper
-		// This uses the new high-level API which handles layout building and executor creation
-		let builder = new CircuitBuilderWrapper(this.schematicWrapper);
-
-		// Helper to resolve region
-		const resolveRegion = (
+		// Helper to resolve region to flat [x, y, z, ...] positions
+		const resolveRegionPositions = (
 			region:
 				| { min: { x: number; y: number; z: number }; max: { x: number; y: number; z: number } }
 				| string
-				| DefinitionRegionWrapper,
+				| DefinitionRegion,
 			filters?: string | string[]
-		) => {
-			let defRegion: DefinitionRegionWrapper;
+		): number[] => {
+			let defRegion: DefinitionRegion;
 
-			if (region instanceof DefinitionRegionWrapper) {
+			if (region instanceof DefinitionRegion) {
 				defRegion = region;
 			} else if (typeof region === "string") {
 				// Try using getRegion to handle scoping automatically
@@ -2111,21 +2092,15 @@ export class SchematicObject extends EventEmitter {
 				defRegion = regionObj.toDefinitionRegion(this.schematicWrapper);
 			} else {
 				// It's a simple bounds object
-				defRegion = DefinitionRegionWrapper.fromBounds(
-					new BlockPosition(region.min.x, region.min.y, region.min.z),
-					new BlockPosition(region.max.x, region.max.y, region.max.z)
+				defRegion = DefinitionRegion.fromBounds(
+					region.min.x,
+					region.min.y,
+					region.min.z,
+					region.max.x,
+					region.max.y,
+					region.max.z
 				);
 			}
-
-			// Apply additional filters from arguments if provided
-			// Note: If the region itself already applied filters (in toDefinitionRegion),
-			// these will be applied ON TOP (intersection or union depending on intent, here usually filtering further)
-			// But actually, toDefinitionRegion returns the filtered points.
-			// filterByBlock returns a subset. So applying another filterByBlock intersects.
-
-			// However, the previous logic was: if filters provided, filter the box.
-			// Now: if region has internal filters, it returns filtered points.
-			// If we also provide filters here, we probably want to apply them too.
 
 			if (filters) {
 				const filterList = Array.isArray(filters) ? filters : [filters];
@@ -2137,27 +2112,21 @@ export class SchematicObject extends EventEmitter {
 					for (let i = 1; i < filterList.length; i++) {
 						const nextFiltered = defRegion.filterByBlock(this.schematicWrapper, filterList[i]);
 						filteredRegion.unionInto(nextFiltered);
-						nextFiltered.free();
-					}
-
-					// If defRegion was created locally or returned new from toDefinitionRegion, we should free it
-					if (!(region instanceof DefinitionRegionWrapper)) {
-						defRegion.free();
 					}
 
 					defRegion = filteredRegion;
 				}
 			}
 
-			return defRegion;
+			return JSON.parse(defRegion.positionsJson()) as number[];
 		};
 
 		// Helper to resolve sort strategy
-		const resolveSort = (sort?: string | SortStrategyWrapper): SortStrategyWrapper | undefined => {
+		const resolveSort = (sort?: string | SortStrategy): SortStrategy | undefined => {
 			if (!sort) return undefined;
-			if (sort instanceof SortStrategyWrapper) return sort;
+			if (sort instanceof SortStrategy) return sort;
 			if (typeof sort === "string") {
-				return SortStrategyWrapper.fromString(sort);
+				return SortStrategy.fromString(sort);
 			}
 			return undefined;
 		};
@@ -2168,25 +2137,25 @@ export class SchematicObject extends EventEmitter {
 			const effectiveBits = input.mode === "signal" && input.bits < 4 ? 4 : input.bits;
 
 			const type = input.signed
-				? IoTypeWrapper.signedInt(effectiveBits)
-				: IoTypeWrapper.unsignedInt(effectiveBits);
+				? IoType.signedInt(effectiveBits)
+				: IoType.unsignedInt(effectiveBits);
 
-			const region = resolveRegion(input.region, input.blockFilter);
+			const regionPositions = resolveRegionPositions(input.region, input.blockFilter);
 			const sortStrategy = resolveSort(input.sort);
 
 			if (input.mode === "signal") {
-				const layout = LayoutFunctionWrapper.packed4();
+				const layout = LayoutFunction.packed4();
 				if (sortStrategy) {
-					builder = builder.withInputSorted(input.name, type, layout, region, sortStrategy);
+					builder.withInputSorted(input.name, type, layout, regionPositions, sortStrategy);
 				} else {
-					builder = builder.withInput(input.name, type, layout, region);
+					builder.withInput(input.name, type, layout, regionPositions);
 				}
 			} else {
 				// Use Auto for default/binary mode
 				if (sortStrategy) {
-					builder = builder.withInputAutoSorted(input.name, type, region, sortStrategy);
+					builder.withInputAutoSorted(input.name, type, regionPositions, sortStrategy);
 				} else {
-					builder = builder.withInputAuto(input.name, type, region);
+					builder.withInputAuto(input.name, type, regionPositions);
 				}
 			}
 		}
@@ -2197,25 +2166,25 @@ export class SchematicObject extends EventEmitter {
 			const effectiveBits = output.mode === "signal" && output.bits < 4 ? 4 : output.bits;
 
 			const type = output.signed
-				? IoTypeWrapper.signedInt(effectiveBits)
-				: IoTypeWrapper.unsignedInt(effectiveBits);
+				? IoType.signedInt(effectiveBits)
+				: IoType.unsignedInt(effectiveBits);
 
-			const region = resolveRegion(output.region, output.blockFilter);
+			const regionPositions = resolveRegionPositions(output.region, output.blockFilter);
 			const sortStrategy = resolveSort(output.sort);
 
 			if (output.mode === "signal") {
-				const layout = LayoutFunctionWrapper.packed4();
+				const layout = LayoutFunction.packed4();
 				if (sortStrategy) {
-					builder = builder.withOutputSorted(output.name, type, layout, region, sortStrategy);
+					builder.withOutputSorted(output.name, type, layout, regionPositions, sortStrategy);
 				} else {
-					builder = builder.withOutput(output.name, type, layout, region);
+					builder.withOutput(output.name, type, layout, regionPositions);
 				}
 			} else {
 				// Use Auto for default/binary mode
 				if (sortStrategy) {
-					builder = builder.withOutputAutoSorted(output.name, type, region, sortStrategy);
+					builder.withOutputAutoSorted(output.name, type, regionPositions, sortStrategy);
 				} else {
-					builder = builder.withOutputAuto(output.name, type, region);
+					builder.withOutputAuto(output.name, type, regionPositions);
 				}
 			}
 		}
@@ -2236,15 +2205,27 @@ export class SchematicObject extends EventEmitter {
 					sanitizedInputs[key] = typeof val === "boolean" ? (val ? 1 : 0) : val;
 				}
 
-				let executionMode;
-				if (mode === "fixed") {
-					executionMode = ExecutionModeWrapper.fixedTicks(maxTicks);
-				} else {
-					executionMode = ExecutionModeWrapper.untilStable(2, maxTicks);
-				}
+				const executionMode =
+					mode === "fixed"
+						? ExecutionMode.fixedTicks(maxTicks)
+						: ExecutionMode.untilStable(2, maxTicks);
 
-				const result = executor.execute(sanitizedInputs, executionMode);
-				return result;
+				const rawResult = JSON.parse(
+					executor.execute(JSON.stringify(sanitizedInputs), executionMode)
+				) as {
+					outputs: Record<string, any>;
+					ticks_elapsed: number;
+					condition_met: boolean;
+				};
+				const unwrappedOutputs: Record<string, any> = {};
+				for (const [key, val] of Object.entries(rawResult.outputs ?? {})) {
+					unwrappedOutputs[key] =
+						val && typeof val === "object" && "value" in val ? val.value : val;
+				}
+				return {
+					...rawResult,
+					outputs: unwrappedOutputs,
+				};
 			},
 			reset: () => executor.reset(),
 			sync: async () => {
@@ -2253,42 +2234,18 @@ export class SchematicObject extends EventEmitter {
 				this.schematicWrapper = updatedSchematic;
 				// Rebuild visuals
 				await this.rebuildMesh();
-				// Return the current outputs for convenience
-				// Note: This requires polling the outputs again from the executor if we want the latest values
-				// But since syncToSchematic consumes the simulation state, we might not be able to query outputs directly afterwards
-				// unless we re-create the executor or if syncToSchematic keeps the simulation alive.
-				// Based on mchprs logic, sync usually updates the schematic data.
 			},
 			executor,
 		};
 	}
 
-	private getPalettes(schematic: SchematicWrapper): any {
-		// Safety check for get_all_palettes
-		if (typeof schematic.get_all_palettes === "function") {
-			return schematic.get_all_palettes();
-		}
-
-		console.warn("[SchematicObject] get_all_palettes missing, falling back to get_palette");
-
-		// Fallback to get_palette
-		if (typeof schematic.get_palette === "function") {
-			return { default: schematic.get_palette() };
-		}
-
-		console.error("[SchematicObject] Both get_all_palettes and get_palette are missing!");
-		return { default: [] };
-	}
-
 	public getBlockEntitiesMap(): Map<string, any> {
 		if (this.blockEntitiesMap === null) {
 			this.blockEntitiesMap = new Map();
-			const entities = this.schematicWrapper.get_all_block_entities() || [];
+			const entities = getAllBlockEntities(this.schematicWrapper);
 			for (const entity of entities) {
-				if (entity && entity.position && entity.position.length === 3) {
-					const key = `${entity.position[0]},${entity.position[1]},${entity.position[2]}`;
-					this.blockEntitiesMap.set(key, entity);
-				}
+				const key = `${entity.position[0]},${entity.position[1]},${entity.position[2]}`;
+				this.blockEntitiesMap.set(key, entity);
 			}
 		}
 		return this.blockEntitiesMap;
@@ -2300,7 +2257,7 @@ export class SchematicObject extends EventEmitter {
 			position = new THREE.Vector3(position[0], position[1], position[2]);
 		}
 
-		this.schematicWrapper.set_block(position.x, position.y, position.z, blockType);
+		this.schematicWrapper.setBlock(position.x, position.y, position.z, blockType);
 
 		// Invalidate cached dimensions since we modified the schematic
 		this._cachedDimensions = null;
@@ -2319,7 +2276,15 @@ export class SchematicObject extends EventEmitter {
 			position = new THREE.Vector3(position[0], position[1], position[2]);
 		}
 
-		this.schematicWrapper.setBlockWithNbt(position.x, position.y, position.z, blockType, nbtData);
+		this.schematicWrapper.setBlockWithNbt(
+			position.x,
+			position.y,
+			position.z,
+			blockType,
+			JSON.stringify(nbtData)
+		);
+		this._cachedDimensions = null;
+		this.blockEntitiesMap = null;
 		performanceMonitor.endOperation("setBlockWithNbt");
 	}
 
@@ -2329,7 +2294,7 @@ export class SchematicObject extends EventEmitter {
 	 */
 	public compileInsign(): any {
 		try {
-			return this.schematicWrapper.compileInsign();
+			return JSON.parse(this.schematicWrapper.compileInsignJson());
 		} catch (e) {
 			console.warn("[SchematicObject] Insign compilation failed:", e);
 			return null;
@@ -2425,7 +2390,7 @@ export class SchematicObject extends EventEmitter {
 			excludeBlocks = [];
 		}
 
-		await this.schematicWrapper.copy_region(
+		this.schematicWrapper.copyRegion(
 			sourceSchematic.schematicWrapper,
 			sourceMin.x,
 			sourceMin.y,
@@ -2436,8 +2401,10 @@ export class SchematicObject extends EventEmitter {
 			targetPosition.x,
 			targetPosition.y,
 			targetPosition.z,
-			excludeBlocks
+			JSON.stringify(excludeBlocks)
 		);
+		this._cachedDimensions = null;
+		this.blockEntitiesMap = null;
 
 		if (rebuild) {
 			await this.rebuildMesh();
@@ -2448,7 +2415,7 @@ export class SchematicObject extends EventEmitter {
 		if (Array.isArray(position)) {
 			position = new THREE.Vector3(position[0], position[1], position[2]);
 		}
-		return this.schematicWrapper.get_block(position.x, position.y, position.z);
+		return getBlockNameSafe(this.schematicWrapper, position.x, position.y, position.z);
 	}
 
 	public debugBlock(position: THREE.Vector3 | { x: number; y: number; z: number }) {
@@ -2457,28 +2424,30 @@ export class SchematicObject extends EventEmitter {
 		const z = Math.floor(position.z);
 
 		console.log(`🔍 Debug Block at (${x}, ${y}, ${z}):`);
-		const blockType = this.schematicWrapper.get_block(x, y, z);
+		const blockType = getBlockNameSafe(this.schematicWrapper, x, y, z);
 		console.log(`Type: ${blockType}`);
 
 		try {
-			// @ts-ignore
-			const blockState = this.schematicWrapper.get_block_with_properties?.(x, y, z);
+			const blockState = getBlockWithPropertiesSafe(this.schematicWrapper, x, y, z);
 			if (blockState) {
-				console.log(`Properties:`, blockState.properties());
+				console.log(`Properties:`, blockState.properties);
 			}
 		} catch (e) {
 			console.warn("Could not get block properties:", e);
 		}
 
 		try {
-			const sim = this.schematicWrapper.create_simulation_world();
-			console.log(`Redstone Power: ${sim.get_redstone_power(x, y, z)}`);
-			// @ts-ignore
-			if (sim.is_lit) {
-				// @ts-ignore
-				console.log(`Is Lit: ${sim.is_lit(x, y, z)}`);
-			}
-			sim.free();
+			const sim = TickSimulation.fromSchematic(
+				this.schematicWrapper,
+				TickSettleMode.InWorld,
+				0,
+				0,
+				0,
+				""
+			);
+			const trace = JSON.parse(sim.conductionTrace(x, y, z)) as { power?: number; state?: string };
+			console.log(`Redstone Power: ${trace.power ?? 0}`);
+			console.log(`Sim State: ${trace.state ?? ""}`);
 		} catch (e) {
 			console.warn("Could not check simulation state:", e);
 		}
@@ -2490,7 +2459,7 @@ export class SchematicObject extends EventEmitter {
 		for (let x = 0; x < dimensions[0]; x++) {
 			for (let y = 0; y < dimensions[1]; y++) {
 				for (let z = 0; z < dimensions[2]; z++) {
-					const block = this.schematicWrapper.get_block(x, y, z);
+					const block = getBlockNameSafe(this.schematicWrapper, x, y, z);
 					if (block === replaceBlock) {
 						blocks.push([new THREE.Vector3(x, y, z), newBlock]);
 					}
@@ -2574,50 +2543,45 @@ export class SchematicObject extends EventEmitter {
 			}
 		}
 
-		// Use WASM optimization to get both blocks and pre-filtered entities
-		// Cast to any as TS definitions might not be up to date immediately
-		let chunkData: any;
-		let blocks: any[];
-		let entities: any[] | undefined;
+		// Extract only the blocks inside this chunk using Nucleation's bounded non-air query
+		if (this._currentPalette.length === 0) {
+			this._currentPalette = [{ name: "minecraft:air", properties: {} }];
+		}
+		const { blocks, paletteChanged, previousPaletteLength } = extractChunkBlocks(
+			this.schematicWrapper,
+			chunkOffset.x,
+			chunkOffset.y,
+			chunkOffset.z,
+			this.chunkDimensions.chunkWidth,
+			this.chunkDimensions.chunkHeight,
+			this.chunkDimensions.chunkLength,
+			this._currentPalette,
+			this._paletteMap.size > 0 ? this._paletteMap : undefined
+		);
 
-		// Check if the new method exists (it should with nucleation 0.1.116)
-		if ((this.schematicWrapper as any).getChunkData) {
-			chunkData = (this.schematicWrapper as any).getChunkData(
-				chunkX,
-				chunkY,
-				chunkZ,
-				this.chunkDimensions.chunkWidth,
-				this.chunkDimensions.chunkHeight,
-				this.chunkDimensions.chunkLength
-			);
-			blocks = chunkData.blocks;
-			entities = chunkData.entities;
-		} else {
-			// Fallback for older versions
-			blocks = this.schematicWrapper.get_chunk_blocks_indices(
-				chunkOffset.x,
-				chunkOffset.y,
-				chunkOffset.z,
-				this.chunkDimensions.chunkWidth,
-				this.chunkDimensions.chunkHeight,
-				this.chunkDimensions.chunkLength
-			);
+		// Keep per-chunk block store in sync for future incremental deltas & neighbor aprons
+		this.replaceChunkInBlockStore(chunkX, chunkY, chunkZ, blocks);
+
+		if (paletteChanged) {
+			await this.worldMeshBuilder.appendPaletteEntries(this._currentPalette, previousPaletteLength);
 		}
 
 		// Remove old chunk objects from the scene
 		this.removeChunkObjects(chunkX, chunkY, chunkZ);
 
-		// Build new chunk objects using the optimized format
+		const apronBlocks = this.buildChunkApronFromStore(chunkX, chunkY, chunkZ);
+
+		// Build new chunk objects using the optimized packed Int32Array format
 		const newChunkObjects = await this.worldMeshBuilder.getChunkMesh(
 			{
-				blocks: blocks, // This is already in format: [[x,y,z,paletteIndex],...]
+				blocks,
 				chunk_x: chunkX,
 				chunk_y: chunkY,
 				chunk_z: chunkZ,
+				apronBlocks,
 			},
 			this,
-			this.renderingBounds,
-			entities // Pass pre-filtered entities if available
+			this.renderingBounds
 		);
 
 		// Apply properties to the new objects
@@ -2629,6 +2593,298 @@ export class SchematicObject extends EventEmitter {
 
 		// Update the chunk object reference in chunkMeshes map
 		this.setChunkObjectsAt(chunkX, chunkY, chunkZ, newChunkObjects);
+		this.schematicRenderer.invalidate();
+	}
+
+	private packLocalCoord(lx: number, ly: number, lz: number): number {
+		const W = this.chunkDimensions.chunkWidth;
+		const L = this.chunkDimensions.chunkLength;
+		return (ly * L + lz) * W + lx;
+	}
+
+	private populateChunkBlockStore(
+		chunks: ChunkBlockData[],
+		dims: { chunkWidth: number; chunkHeight: number; chunkLength: number }
+	): void {
+		this._chunkBlockStore.clear();
+		const W = dims.chunkWidth;
+		const H = dims.chunkHeight;
+		const L = dims.chunkLength;
+		for (const c of chunks) {
+			const map = new Map<number, number>();
+			const baseX = c.chunk_x * W;
+			const baseY = c.chunk_y * H;
+			const baseZ = c.chunk_z * L;
+			const b = c.blocks;
+			for (let i = 0; i < b.length; i += 4) {
+				const lx = b[i] - baseX;
+				const ly = b[i + 1] - baseY;
+				const lz = b[i + 2] - baseZ;
+				map.set((ly * L + lz) * W + lx, b[i + 3]);
+			}
+			this._chunkBlockStore.set(`${c.chunk_x},${c.chunk_y},${c.chunk_z}`, map);
+		}
+	}
+
+	private replaceChunkInBlockStore(
+		chunkX: number,
+		chunkY: number,
+		chunkZ: number,
+		blocks: Int32Array
+	): void {
+		const key = `${chunkX},${chunkY},${chunkZ}`;
+		if (blocks.length === 0) {
+			this._chunkBlockStore.delete(key);
+			return;
+		}
+		const W = this.chunkDimensions.chunkWidth;
+		const H = this.chunkDimensions.chunkHeight;
+		const L = this.chunkDimensions.chunkLength;
+		const baseX = chunkX * W;
+		const baseY = chunkY * H;
+		const baseZ = chunkZ * L;
+		const map = new Map<number, number>();
+		for (let i = 0; i < blocks.length; i += 4) {
+			const lx = blocks[i] - baseX;
+			const ly = blocks[i + 1] - baseY;
+			const lz = blocks[i + 2] - baseZ;
+			map.set((ly * L + lz) * W + lx, blocks[i + 3]);
+		}
+		this._chunkBlockStore.set(key, map);
+	}
+
+	private packChunkBlocksFromStore(chunkX: number, chunkY: number, chunkZ: number): Int32Array {
+		const map = this._chunkBlockStore.get(`${chunkX},${chunkY},${chunkZ}`);
+		if (!map || map.size === 0) return new Int32Array(0);
+		const W = this.chunkDimensions.chunkWidth;
+		const H = this.chunkDimensions.chunkHeight;
+		const L = this.chunkDimensions.chunkLength;
+		const baseX = chunkX * W;
+		const baseY = chunkY * H;
+		const baseZ = chunkZ * L;
+		const layerSize = W * L;
+		const out = new Int32Array(map.size * 4);
+		let idx = 0;
+		for (const [packed, paletteId] of map) {
+			const ly = Math.floor(packed / layerSize);
+			const rem = packed - ly * layerSize;
+			const lz = Math.floor(rem / W);
+			const lx = rem - lz * W;
+			out[idx++] = baseX + lx;
+			out[idx++] = baseY + ly;
+			out[idx++] = baseZ + lz;
+			out[idx++] = paletteId;
+		}
+		return out;
+	}
+
+	private buildChunkApronFromStore(
+		chunkX: number,
+		chunkY: number,
+		chunkZ: number
+	): Int32Array | undefined {
+		const W = this.chunkDimensions.chunkWidth;
+		const H = this.chunkDimensions.chunkHeight;
+		const L = this.chunkDimensions.chunkLength;
+		const layerSize = W * L;
+		const apron: number[] = [];
+
+		const samplePlane = (
+			nx: number,
+			ny: number,
+			nz: number,
+			axis: "x" | "y" | "z",
+			fixedLocal: number
+		) => {
+			const map = this._chunkBlockStore.get(`${nx},${ny},${nz}`);
+			if (!map || map.size === 0) return;
+			const baseX = nx * W;
+			const baseY = ny * H;
+			const baseZ = nz * L;
+			for (const [packed, paletteId] of map) {
+				const ly = Math.floor(packed / layerSize);
+				const rem = packed - ly * layerSize;
+				const lz = Math.floor(rem / W);
+				const lx = rem - lz * W;
+				if (
+					(axis === "x" && lx === fixedLocal) ||
+					(axis === "y" && ly === fixedLocal) ||
+					(axis === "z" && lz === fixedLocal)
+				) {
+					apron.push(baseX + lx, baseY + ly, baseZ + lz, paletteId);
+				}
+			}
+		};
+
+		samplePlane(chunkX + 1, chunkY, chunkZ, "x", 0);
+		samplePlane(chunkX - 1, chunkY, chunkZ, "x", W - 1);
+		samplePlane(chunkX, chunkY + 1, chunkZ, "y", 0);
+		samplePlane(chunkX, chunkY - 1, chunkZ, "y", H - 1);
+		samplePlane(chunkX, chunkY, chunkZ + 1, "z", 0);
+		samplePlane(chunkX, chunkY, chunkZ - 1, "z", L - 1);
+
+		return apron.length > 0 ? new Int32Array(apron) : undefined;
+	}
+
+	/**
+	 * Apply a batch of live block-state deltas (e.g. from `TickSimulation.changesJsonFrom`)
+	 * by patching only the affected cells and re-meshing ONLY the dirty 16³ chunks
+	 * (plus adjacent seam chunks for cross-chunk face culling).
+	 *
+	 * @returns Number of chunks re-meshed.
+	 */
+	public async applyBlockDeltas(
+		deltas: Array<{ pos: [number, number, number]; state: string }>,
+		syncToSchematicWrapper = false
+	): Promise<number> {
+		if (!deltas || deltas.length === 0) return 0;
+
+		// Ensure we have a per-chunk mesh layout before patching individual chunks.
+		// If initially built in merged "batched" mode, split once to per-chunk meshes.
+		if (this.chunkMeshes.has("batched")) {
+			const batchedMeshes = this.chunkMeshes.get("batched") ?? [];
+			for (const obj of batchedMeshes) {
+				this.group.remove(obj);
+				obj.traverse((child) => {
+					if (child instanceof THREE.Mesh) {
+						child.geometry?.dispose();
+					}
+				});
+			}
+			this.chunkMeshes.delete("batched");
+			this.meshes = [];
+			const { meshes, chunkMap } = await this.buildSchematicMeshesIncremental(
+				this,
+				this.chunkDimensions
+			);
+			this.chunkMeshes = chunkMap;
+			this.meshes = meshes as THREE.Mesh[];
+		}
+
+		if (this._currentPalette.length === 0) {
+			this._currentPalette = [{ name: "minecraft:air", properties: {} }];
+		}
+
+		// Deduplicate multiple updates to the same cell within a single tick batch
+		const latestByPos = new Map<string, { x: number; y: number; z: number; state: string }>();
+		for (const delta of deltas) {
+			const [x, y, z] = delta.pos;
+			latestByPos.set(`${x},${y},${z}`, { x, y, z, state: delta.state });
+		}
+
+		const W = this.chunkDimensions.chunkWidth;
+		const H = this.chunkDimensions.chunkHeight;
+		const L = this.chunkDimensions.chunkLength;
+		const prevPaletteLen = this._currentPalette.length;
+		const dirtyChunks = new Map<string, [number, number, number]>();
+
+		const markDirty = (cx: number, cy: number, cz: number) => {
+			dirtyChunks.set(`${cx},${cy},${cz}`, [cx, cy, cz]);
+		};
+
+		for (const { x, y, z, state } of latestByPos.values()) {
+			const cx = Math.floor(x / W);
+			const cy = Math.floor(y / H);
+			const cz = Math.floor(z / L);
+			const lx = x - cx * W;
+			const ly = y - cy * H;
+			const lz = z - cz * L;
+			const chunkKey = `${cx},${cy},${cz}`;
+			const packed = this.packLocalCoord(lx, ly, lz);
+
+			const parsed = parseBlockStateString(state);
+			const isInvisible = AIR_BLOCKS.has(parsed.name) || parsed.name === "minecraft:moving_piston";
+
+			let chunkMap = this._chunkBlockStore.get(chunkKey);
+			const prevId = chunkMap?.get(packed) ?? 0;
+
+			if (isInvisible) {
+				if (prevId === 0) continue;
+				chunkMap?.delete(packed);
+				if (chunkMap && chunkMap.size === 0) {
+					this._chunkBlockStore.delete(chunkKey);
+				}
+			} else {
+				const newId = internPaletteEntry(
+					this._currentPalette,
+					this._paletteMap,
+					parsed.name,
+					parsed.properties
+				);
+				if (prevId === newId) continue;
+				if (!chunkMap) {
+					chunkMap = new Map<number, number>();
+					this._chunkBlockStore.set(chunkKey, chunkMap);
+				}
+				chunkMap.set(packed, newId);
+			}
+
+			if (syncToSchematicWrapper) {
+				try {
+					this.schematicWrapper.setBlockFromString(x, y, z, state);
+				} catch {
+					/* ignore unsupported/out-of-bounds state strings on wrapper */
+				}
+			}
+
+			markDirty(cx, cy, cz);
+			if (lx === 0 && this._chunkBlockStore.has(`${cx - 1},${cy},${cz}`)) {
+				markDirty(cx - 1, cy, cz);
+			} else if (lx === W - 1 && this._chunkBlockStore.has(`${cx + 1},${cy},${cz}`)) {
+				markDirty(cx + 1, cy, cz);
+			}
+			if (ly === 0 && this._chunkBlockStore.has(`${cx},${cy - 1},${cz}`)) {
+				markDirty(cx, cy - 1, cz);
+			} else if (ly === H - 1 && this._chunkBlockStore.has(`${cx},${cy + 1},${cz}`)) {
+				markDirty(cx, cy + 1, cz);
+			}
+			if (lz === 0 && this._chunkBlockStore.has(`${cx},${cy},${cz - 1}`)) {
+				markDirty(cx, cy, cz - 1);
+			} else if (lz === L - 1 && this._chunkBlockStore.has(`${cx},${cy},${cz + 1}`)) {
+				markDirty(cx, cy, cz + 1);
+			}
+		}
+
+		if (dirtyChunks.size === 0) return 0;
+
+		if (this._currentPalette.length > prevPaletteLen) {
+			await this.worldMeshBuilder.appendPaletteEntries(this._currentPalette, prevPaletteLen);
+		}
+
+		// Rebuild all dirty chunks in parallel across the worker pool
+		const rebuildTasks = Array.from(dirtyChunks.values()).map(async ([cx, cy, cz]) => {
+			const blocks = this.packChunkBlocksFromStore(cx, cy, cz);
+			const apronBlocks = this.buildChunkApronFromStore(cx, cy, cz);
+
+			if (blocks.length === 0) {
+				this.removeChunkObjects(cx, cy, cz);
+				return;
+			}
+
+			const newChunkObjects = await this.worldMeshBuilder.getChunkMesh(
+				{
+					blocks,
+					chunk_x: cx,
+					chunk_y: cy,
+					chunk_z: cz,
+					apronBlocks,
+				},
+				this,
+				this.renderingBounds
+			);
+
+			// Swap atomically: remove old chunk only once the replacement mesh is ready (zero flicker!)
+			this.removeChunkObjects(cx, cy, cz);
+			this.applyPropertiesToObjects(newChunkObjects);
+			for (const obj of newChunkObjects) {
+				this.group.add(obj);
+			}
+			this.setChunkObjectsAt(cx, cy, cz, newChunkObjects);
+		});
+
+		await Promise.all(rebuildTasks);
+		this.schematicRenderer.invalidate();
+		return dirtyChunks.size;
 	}
 
 	private removeChunkObjects(chunkX: number, chunkY: number, chunkZ: number) {
@@ -2779,31 +3035,20 @@ export class SchematicObject extends EventEmitter {
 		for (let x = 0; x < dimensions[0]; x++) {
 			for (let y = 0; y < dimensions[1]; y++) {
 				for (let z = 0; z < dimensions[2]; z++) {
-					const blockName = this.schematicWrapper.get_block(x, y, z);
-					if (blockName && blockName !== "minecraft:air") {
-						// Get block properties using the correct method name
-						let properties = {};
-						try {
-							const blockWithProps = this.schematicWrapper.get_block_with_properties?.(x, y, z);
-							if (blockWithProps) {
-								// Extract properties from BlockStateWrapper if available
-								properties = blockWithProps.properties || {};
-							}
-						} catch (error) {
-							// Fallback to empty properties if method doesn't exist or fails
-							properties = {};
-						}
+					const blockState = getBlockWithPropertiesSafe(this.schematicWrapper, x, y, z);
+					if (blockState && blockState.name !== "minecraft:air") {
+						const properties = blockState.properties;
 
 						const blockData: BlockData = {
 							x,
 							y,
 							z,
-							name: blockName,
-							properties: properties,
+							name: blockState.name,
+							properties,
 							chunk_x: Math.floor(x / this.chunkDimensions.chunkWidth),
 							chunk_y: Math.floor(y / this.chunkDimensions.chunkHeight),
 							chunk_z: Math.floor(z / this.chunkDimensions.chunkLength),
-							stateKey: `${blockName}${
+							stateKey: `${blockState.name}${
 								Object.keys(properties).length > 0
 									? `[${Object.entries(properties)
 											.map(([k, v]) => `${k}=${v}`)

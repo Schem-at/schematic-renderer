@@ -4,6 +4,7 @@ import { Highlight } from "./Highlight";
 import { BlockData } from "./types";
 import { SchematicRenderer } from "../../SchematicRenderer";
 import { SelectableObject } from "../../managers/SelectableObject";
+import { getBlockEntitySafe, getBlockWithPropertiesSafe } from "../../utils/nucleationHelpers";
 
 export class HoverHighlight implements Highlight {
 	private schematicRenderer: SchematicRenderer;
@@ -91,22 +92,24 @@ export class HoverHighlight implements Highlight {
 		const firstSchematic = this.schematicRenderer.schematicManager.getAllSchematics()[0];
 		if (!firstSchematic) return null;
 
-		const block = firstSchematic.schematicWrapper.get_block_with_properties(
+		const block = getBlockWithPropertiesSafe(
+			firstSchematic.schematicWrapper,
 			position.x,
 			position.y,
 			position.z
 		);
 
 		if (block) {
-			const blockEntity = firstSchematic.schematicWrapper.get_block_entity(
+			const blockEntity = getBlockEntitySafe(
+				firstSchematic.schematicWrapper,
 				position.x,
 				position.y,
 				position.z
 			);
 
 			return {
-				name: block.name(),
-				properties: block.properties(),
+				name: block.name,
+				properties: block.properties,
 				blockEntity,
 			};
 		}

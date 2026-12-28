@@ -3,17 +3,9 @@ import * as THREE from "three";
 
 // Mock all problematic imports
 vi.mock("nucleation", () => ({
-	default: vi.fn().mockResolvedValue(undefined),
-	SchematicWrapper: class {},
+	Schematic: class {},
 }));
 vi.mock("../../workers/MeshBuilder.worker?worker&inline", () => ({
-	default: class MockWorker {
-		postMessage() {}
-		terminate() {}
-		onmessage = null;
-	},
-}));
-vi.mock("../../workers/NucleationMesh.worker?worker&inline", () => ({
 	default: class MockWorker {
 		postMessage() {}
 		terminate() {}

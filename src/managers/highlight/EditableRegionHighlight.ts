@@ -2,7 +2,8 @@ import * as THREE from "three";
 import { Highlight } from "./Highlight";
 import { SchematicRenderer } from "../../SchematicRenderer";
 import { SelectableObject } from "../SelectableObject";
-import { DefinitionRegionWrapper, BlockPosition, SchematicWrapper } from "../../nucleationExports";
+import { DefinitionRegion, Schematic } from "../../nucleationExports";
+import { getRegionBoundsSafe, getRegionBoxes } from "../../utils/nucleationHelpers";
 
 export interface EditableRegionOptions {
 	name: string;
@@ -19,9 +20,9 @@ export class EditableRegionHighlight implements Highlight, SelectableObject {
 	public group: THREE.Group;
 
 	// 'baseRegion' stores the original, unfiltered selection (usually from bounds)
-	private baseRegion: DefinitionRegionWrapper;
+	private baseRegion: DefinitionRegion;
 	// 'activeRegion' stores the potentially filtered region used for display and logic
-	private activeRegion: DefinitionRegionWrapper;
+	private activeRegion: DefinitionRegion;
 
 	// Visual components
 	private meshes: THREE.Mesh[] = [];
@@ -45,9 +46,13 @@ export class EditableRegionHighlight implements Highlight, SelectableObject {
 		this.schematicId = options.schematicId;
 
 		// Initialize the base region
-		this.baseRegion = DefinitionRegionWrapper.fromBounds(
-			new BlockPosition(options.min.x, options.min.y, options.min.z),
-			new BlockPosition(options.max.x, options.max.y, options.max.z)
+		this.baseRegion = DefinitionRegion.fromBounds(
+			options.min.x,
+			options.min.y,
+			options.min.z,
+			options.max.x,
+			options.max.y,
+			options.max.z
 		);
 		// Initialize active region as a copy of base
 		this.activeRegion = this.baseRegion.copy();
@@ -104,7 +109,7 @@ export class EditableRegionHighlight implements Highlight, SelectableObject {
 		}
 	}
 
-	public getDefinitionRegion(): DefinitionRegionWrapper {
+	public getDefinitionRegion(): DefinitionRegion {
 		return this.activeRegion;
 	}
 
@@ -112,14 +117,11 @@ export class EditableRegionHighlight implements Highlight, SelectableObject {
 	 * Recomputes the active region from base region + filters
 	 */
 	private updateActiveRegion(): void {
-		// Free old active region
-		this.activeRegion.free();
-
 		if (this.filters.length === 0) {
 			this.activeRegion = this.baseRegion.copy();
 		} else {
 			// Need schematic for filtering
-			let schematicWrapper: SchematicWrapper | undefined;
+			let schematicWrapper: Schematic | undefined;
 
 			if (this.schematicId) {
 				const schematic = this.renderer.schematicManager?.getSchematic(this.schematicId);
@@ -139,10 +141,8 @@ export class EditableRegionHighlight implements Highlight, SelectableObject {
 			for (let i = 1; i < this.filters.length; i++) {
 				const nextFiltered = copy.filterByBlock(schematicWrapper, this.filters[i]);
 				filteredRegion.unionInto(nextFiltered);
-				nextFiltered.free();
 			}
 
-			copy.free();
 			this.activeRegion = filteredRegion;
 		}
 
@@ -167,7 +167,7 @@ export class EditableRegionHighlight implements Highlight, SelectableObject {
 
 		// 2. Calculate overall bounds and center
 		// Use ACTIVE region for visuals
-		const bounds = this.activeRegion.getBounds();
+		const bounds = getRegionBoundsSafe(this.activeRegion);
 		if (!bounds) return; // Empty region
 
 		const min = new THREE.Vector3(bounds.min[0], bounds.min[1], bounds.min[2]);
@@ -193,7 +193,7 @@ export class EditableRegionHighlight implements Highlight, SelectableObject {
 		this.group.scale.set(1, 1, 1);
 
 		// 3. Create meshes for each box, relative to group center
-		const boxes = this.activeRegion.getBoxes();
+		const boxes = getRegionBoxes(this.activeRegion);
 		const epsilon = 0.005;
 
 		for (const box of boxes) {
@@ -319,7 +319,7 @@ export class EditableRegionHighlight implements Highlight, SelectableObject {
 
 		// Get current definition bounds from ACTIVE region
 		// (because that's what we see and manipulate)
-		const bounds = this.activeRegion.getBounds();
+		const bounds = getRegionBoundsSafe(this.activeRegion);
 		if (!bounds) return;
 
 		const min = new THREE.Vector3(bounds.min[0], bounds.min[1], bounds.min[2]);
@@ -348,10 +348,13 @@ export class EditableRegionHighlight implements Highlight, SelectableObject {
 		// If we are manipulating a filtered region, what does it mean to resize it?
 		// Typically, we resize the selection area.
 		// For now, let's assume we re-define the base region to these new bounds.
-		this.baseRegion.free();
-		this.baseRegion = DefinitionRegionWrapper.fromBounds(
-			new BlockPosition(newMin.x, newMin.y, newMin.z),
-			new BlockPosition(newMax.x, newMax.y, newMax.z)
+		this.baseRegion = DefinitionRegion.fromBounds(
+			newMin.x,
+			newMin.y,
+			newMin.z,
+			newMax.x,
+			newMax.y,
+			newMax.z
 		);
 
 		// Recompute active region (apply filters to new base)
@@ -389,7 +392,7 @@ export class EditableRegionHighlight implements Highlight, SelectableObject {
 	 * If the region is empty (e.g. filter matches nothing), returns empty/zero bounds.
 	 */
 	public getBounds(): { min: THREE.Vector3; max: THREE.Vector3 } {
-		const bounds = this.activeRegion.getBounds();
+		const bounds = getRegionBoundsSafe(this.activeRegion);
 		if (!bounds) return { min: new THREE.Vector3(), max: new THREE.Vector3() };
 		return {
 			min: new THREE.Vector3(bounds.min[0], bounds.min[1], bounds.min[2]),
@@ -402,8 +405,8 @@ export class EditableRegionHighlight implements Highlight, SelectableObject {
 	 * Useful for seeing disjoint parts.
 	 */
 	public getBoundingBoxes(): Array<{ min: THREE.Vector3; max: THREE.Vector3 }> {
-		const boxes = this.activeRegion.getBoxes();
-		return boxes.map((box: any) => ({
+		const boxes = getRegionBoxes(this.activeRegion);
+		return boxes.map((box) => ({
 			min: new THREE.Vector3(box.min[0], box.min[1], box.min[2]),
 			max: new THREE.Vector3(box.max[0], box.max[1], box.max[2]),
 		}));
@@ -439,19 +442,14 @@ export class EditableRegionHighlight implements Highlight, SelectableObject {
 		return [...this.filters];
 	}
 
-	// @ts-ignore
-	public toDefinitionRegion(schematic?: SchematicWrapper): DefinitionRegionWrapper {
+	public toDefinitionRegion(_schematic?: Schematic): DefinitionRegion {
 		// activeRegion is already filtered, so just return a copy.
 		// The 'schematic' arg is preserved for API compatibility but not strictly needed if we trust activeRegion.
 		return this.activeRegion.copy();
 	}
 
 	public setBounds(min: THREE.Vector3, max: THREE.Vector3): this {
-		this.baseRegion.free();
-		this.baseRegion = DefinitionRegionWrapper.fromBounds(
-			new BlockPosition(min.x, min.y, min.z),
-			new BlockPosition(max.x, max.y, max.z)
-		);
+		this.baseRegion = DefinitionRegion.fromBounds(min.x, min.y, min.z, max.x, max.y, max.z);
 		this.updateActiveRegion();
 		return this;
 	}
@@ -505,18 +503,10 @@ export class EditableRegionHighlight implements Highlight, SelectableObject {
 			(handle.material as THREE.Material).dispose();
 		});
 		this.handles.clear();
-
-		if (this.baseRegion) {
-			this.baseRegion.free();
-		}
-		if (this.activeRegion) {
-			this.activeRegion.free();
-		}
 	}
 
-	public setBaseRegion(region: DefinitionRegionWrapper): this {
-		this.baseRegion.free();
-		this.baseRegion = region.clone();
+	public setBaseRegion(region: DefinitionRegion): this {
+		this.baseRegion = region.copy();
 		this.updateActiveRegion();
 		return this;
 	}

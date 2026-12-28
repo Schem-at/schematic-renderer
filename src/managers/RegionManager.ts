@@ -1,5 +1,7 @@
 import { EventEmitter } from "events";
 import * as THREE from "three";
+import { SchematicRegions } from "../nucleationExports";
+import { getRegionBoundsSafe, getRegionBoxes } from "../utils/nucleationHelpers";
 import { SchematicRenderer } from "../SchematicRenderer";
 import { EditableRegionHighlight } from "./highlight/EditableRegionHighlight";
 
@@ -192,7 +194,7 @@ export class RegionManager extends EventEmitter {
 		}
 
 		const schematicWrapper = schematic.schematicWrapper;
-		const regionNames: string[] = schematicWrapper.getDefinitionRegionNames();
+		const regionNames: string[] = JSON.parse(SchematicRegions.namesJson(schematicWrapper));
 
 		if (regionNames.length === 0) {
 			return [];
@@ -215,17 +217,16 @@ export class RegionManager extends EventEmitter {
 
 		for (const regionName of regionNames) {
 			try {
-				const defRegion = schematicWrapper.getDefinitionRegion(regionName);
-				const bounds = defRegion.getBounds();
+				const defRegion = SchematicRegions.get(schematicWrapper, regionName);
+				const bounds = getRegionBoundsSafe(defRegion);
 
 				if (!bounds) {
 					console.warn(`[RegionManager] Region '${regionName}' is empty, skipping.`);
-					defRegion.free();
 					continue;
 				}
 
 				// Get region metadata for color/styling
-				const metadata = defRegion.getAllMetadata();
+				const metadata = JSON.parse(defRegion.allMetadataJson()) as Record<string, string>;
 				let color = options.defaultColor ?? 0x00ff88;
 				const opacity = options.defaultOpacity ?? 0.25;
 
@@ -253,7 +254,7 @@ export class RegionManager extends EventEmitter {
 				region.setBaseRegion(defRegion);
 
 				// If the definition region has multiple boxes, we need to set them
-				const boxes = defRegion.getBoxes();
+				const boxes = getRegionBoxes(defRegion);
 				if (boxes.length > 1) {
 					console.log(`[RegionManager] Region '${regionName}' has ${boxes.length} boxes.`);
 				} // Store metadata for reference
@@ -266,8 +267,6 @@ export class RegionManager extends EventEmitter {
 				if (shouldActivate) {
 					region.activate();
 				}
-
-				defRegion.free();
 			} catch (e) {
 				console.error(`[RegionManager] Error loading definition region '${regionName}':`, e);
 			}

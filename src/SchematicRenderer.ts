@@ -1,4 +1,5 @@
-import initializeNucleationWasm from "nucleation";
+import { initializeNucleationWasm } from "./nucleationExports";
+import { getDimensionsTuple } from "./utils/nucleationHelpers";
 
 import * as THREE from "three";
 import { CameraManager } from "./managers/CameraManager";
@@ -32,9 +33,10 @@ import type {
 
 import { GizmoManager } from "./managers/GizmoManager";
 import { SchematicRendererOptions, DEFAULT_OPTIONS } from "./SchematicRendererOptions";
-import { merge } from "lodash";
+import { deepMerge } from "./utils/deepMerge";
 import { UIManager } from "./managers/UIManager";
 import { SimulationManager } from "./managers/SimulationManager";
+import { SimulationVisualsOverlay } from "./managers/highlight/SimulationVisualsOverlay";
 import { BlockInteractionHandler } from "./managers/highlight/BlockInteractionHandler";
 import { InsignManager } from "./managers/InsignManager";
 import { InsignIoManager } from "./managers/InsignIoManager";
@@ -64,6 +66,7 @@ export class SchematicRenderer {
 	public worldMeshBuilder: WorldMeshBuilder | undefined;
 	public gizmoManager: GizmoManager | undefined;
 	public simulationManager: SimulationManager | undefined;
+	public simulationVisualsOverlay: SimulationVisualsOverlay | undefined;
 	public blockInteractionHandler: BlockInteractionHandler | undefined;
 	public insignManager: InsignManager | undefined;
 	public insignIoManager: InsignIoManager | undefined;
@@ -95,7 +98,7 @@ export class SchematicRenderer {
 	) {
 		this.canvas = canvas;
 
-		this.options = merge({}, DEFAULT_OPTIONS, options);
+		this.options = deepMerge({}, DEFAULT_OPTIONS, options);
 
 		// targetFPS is an upper cap on rendered frames; on-demand rendering decides
 		// *whether* to render. enableAdaptiveFPS/idleThreshold are legacy no-ops
@@ -384,12 +387,15 @@ export class SchematicRenderer {
 		// Initialize simulation manager if enabled
 		if (this.options.simulationOptions?.enableSimulation) {
 			this.simulationManager = new SimulationManager(this.eventEmitter);
+			this.simulationVisualsOverlay = new SimulationVisualsOverlay(this.cubane);
 
 			// Hook up simulation callbacks through eventEmitter
 			this.eventEmitter.on("simulationInitialized", () => {
 				if (this.schematicManager) {
 					const firstSchematic = this.schematicManager.getFirstSchematic();
 					if (firstSchematic) {
+						this.simulationVisualsOverlay?.attachTo(firstSchematic.group);
+						this.simulationVisualsOverlay?.clear();
 						this.options.callbacks?.onSimulationInitialized?.(firstSchematic.id);
 					}
 				}
@@ -401,6 +407,35 @@ export class SchematicRenderer {
 			this.eventEmitter.on("simulationTicked", (data: any) => {
 				this.options.callbacks?.onSimulationTicked?.(data.tickCount || 0);
 			});
+			this.eventEmitter.on("simulationDeltas", (data: any) => {
+				const firstSchematic = this.schematicManager?.getFirstSchematic();
+				if (!firstSchematic) return;
+
+				this.simulationVisualsOverlay?.attachTo(firstSchematic.group);
+				const deltas = data.deltas || [];
+				const movingBlocks = data.movingBlocks || [];
+				const entities = data.entities || { items: [], minecarts: [] };
+				const tickCount = data.tickCount || 0;
+
+				const tasks: Promise<unknown>[] = [];
+				if (deltas.length > 0) {
+					tasks.push(firstSchematic.applyBlockDeltas(deltas));
+				}
+				if (this.simulationVisualsOverlay) {
+					tasks.push(this.simulationVisualsOverlay.setMovingBlocks(movingBlocks, tickCount, 0));
+					this.simulationVisualsOverlay.setEntities(entities, 0);
+				}
+
+				if (tasks.length > 0) {
+					Promise.all(tasks)
+						.then(() => this.invalidate())
+						.catch((err) =>
+							console.error("[SchematicRenderer] Failed applying simulation deltas:", err)
+						);
+				} else {
+					this.invalidate();
+				}
+			});
 			this.eventEmitter.on("simulationSynced", (data: any) => {
 				this.options.callbacks?.onSimulationSynced?.();
 				// Update the schematic wrapper with the synced state before rebuilding
@@ -411,8 +446,16 @@ export class SchematicRenderer {
 						firstSchematic.schematicWrapper = updatedSchematic;
 					}
 				}
-				// Rebuild meshes after sync
+				// Rebuild meshes after explicit full sync / reset
 				this.rebuildAllChunks();
+			});
+			this.eventEmitter.on("simulationReset", () => {
+				this.simulationVisualsOverlay?.clear();
+				this.invalidate();
+			});
+			this.eventEmitter.on("simulationDestroyed", () => {
+				this.simulationVisualsOverlay?.clear();
+				this.invalidate();
 			});
 			this.eventEmitter.on("simulationError", (data: any) => {
 				this.options.callbacks?.onSimulationError?.(data.error);
@@ -938,6 +981,16 @@ export class SchematicRenderer {
 			this.needsRender = true;
 		}
 
+		// Smooth 60 FPS sub-tick interpolation for in-flight pistons and live entities
+		if (
+			this.simulationVisualsOverlay &&
+			this.simulationManager?.isSimulationActive() &&
+			this.simulationManager.getState().autoTickEnabled &&
+			this.simulationVisualsOverlay.interpolateFrame(this.simulationManager.getSubTickAlpha())
+		) {
+			this.needsRender = true;
+		}
+
 		// Decide whether to render: the FPS cap must allow it AND the scene must be
 		// dirty or continuously animating.
 		const elapsed = now - this.lastFrameTime;
@@ -1139,7 +1192,7 @@ export class SchematicRenderer {
 			return null;
 		}
 
-		return Array.from(schematic.schematicWrapper.get_dimensions());
+		return Array.from(getDimensionsTuple(schematic.schematicWrapper));
 	}
 
 	/**
@@ -1504,6 +1557,39 @@ export class SchematicRenderer {
 	}
 
 	/**
+	 * Display an instanced redstone update heatmap for ticks `[fromTick, toTick)`.
+	 * Requires `recordUpdates: true` or `simulationManager.startRecordingUpdates()`.
+	 */
+	public showSimulationUpdateHeatmap(fromTick = 0, toTick?: number): void {
+		if (!this.simulationManager || !this.simulationVisualsOverlay) return;
+		const firstSchematic = this.schematicManager?.getFirstSchematic();
+		if (!firstSchematic) return;
+		const end = toTick ?? Math.max(fromTick + 1, this.simulationManager.getState().tickCount + 1);
+		const report = this.simulationManager.getUpdatesHeat(fromTick, end);
+		this.simulationVisualsOverlay.attachTo(firstSchematic.group);
+		this.simulationVisualsOverlay.showUpdateHeatmap(
+			report,
+			this.simulationManager.getSimOriginOffset()
+		);
+		this.invalidate();
+	}
+
+	/**
+	 * Hide any active redstone update heatmap overlay.
+	 */
+	public clearSimulationUpdateHeatmap(): void {
+		this.simulationVisualsOverlay?.clearUpdateHeatmap();
+		this.invalidate();
+	}
+
+	/**
+	 * Return the power-source conduction tree explaining why a block is powered or unpowered.
+	 */
+	public getConductionTrace(x: number, y: number, z: number) {
+		return this.simulationManager?.getConductionTrace(x, y, z) ?? null;
+	}
+
+	/**
 	 * Rebuilds all chunks in all schematics
 	 */
 	private rebuildAllChunks(): void {
@@ -1747,6 +1833,8 @@ export class SchematicRenderer {
 
 	public dispose(): void {
 		// Mark as disposed to stop animation loop
+		this.simulationVisualsOverlay?.dispose();
+		this.simulationVisualsOverlay = undefined;
 		this.isDisposed = true;
 
 		// Cancel any pending frame/idle-poll to stop the loop immediately

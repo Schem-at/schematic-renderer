@@ -108,12 +108,71 @@ class MockWorker {
 global.Worker = MockWorker as unknown as typeof Worker;
 
 // Mock WASM modules
-vi.mock("nucleation", () => ({
-	default: vi.fn().mockResolvedValue(undefined),
-	SchematicWrapper: class MockSchematicWrapper {
-		from_data = vi.fn();
-		get_dimensions = vi.fn().mockReturnValue([16, 16, 16]);
-		get_block = vi.fn();
-		set_block = vi.fn();
-	},
-}));
+vi.mock("nucleation", () => {
+	class MockSchematic {
+		static create = vi.fn().mockImplementation(() => new MockSchematic());
+		static fromData = vi.fn().mockImplementation(() => new MockSchematic());
+		dimensions = vi.fn().mockReturnValue({ x: 16, y: 16, z: 16 });
+		tightDimensions = vi.fn().mockReturnValue({ x: 16, y: 16, z: 16 });
+		tightBoundsMin = vi.fn().mockReturnValue({ x: 0, y: 0, z: 0 });
+		tightBoundsMax = vi.fn().mockReturnValue({ x: 15, y: 15, z: 15 });
+		getBlockName = vi.fn().mockReturnValue("minecraft:air");
+		getBlockString = vi.fn().mockReturnValue("minecraft:air");
+		setBlock = vi.fn().mockReturnValue(true);
+		renderRegionsJson = vi.fn().mockReturnValue("[]");
+		regionBlockIndices = vi.fn().mockReturnValue(new Uint32Array(0));
+		getAllBlockEntitiesJson = vi.fn().mockReturnValue("[]");
+		clearContents = vi.fn();
+	}
+	return {
+		Schematic: MockSchematic,
+		SchematicRegions: { namesJson: vi.fn().mockReturnValue("[]"), get: vi.fn() },
+		DefinitionRegion: { fromBounds: vi.fn(), create: vi.fn() },
+		MchprsWorld: { create: vi.fn(), createWithOptions: vi.fn(), createWithCustomIo: vi.fn() },
+		TickSettleMode: { InWorld: "InWorld", Placement: "Placement", Quiet: "Quiet" },
+		TickSimulation: {
+			blockEntityAuditJson: vi
+				.fn()
+				.mockReturnValue('{"present":0,"missing_total":0,"missing":[],"summary":""}'),
+			lastErrorDetail: vi.fn().mockReturnValue(""),
+			fromSchematic: vi.fn().mockReturnValue({
+				checkpoint: vi.fn().mockReturnValue(0),
+				restore: vi.fn(),
+				run: vi.fn(),
+				step: vi.fn(),
+				runUntilQuiescent: vi.fn().mockReturnValue(true),
+				isQuiescent: vi.fn().mockReturnValue(true),
+				bakeTo: vi.fn().mockReturnValue(0),
+				useBlock: vi.fn(),
+				placeBlock: vi.fn(),
+				getBlock: vi.fn().mockReturnValue("minecraft:air"),
+				conductionTrace: vi.fn().mockReturnValue('{"power":0}'),
+				machineGraphJson: vi.fn().mockReturnValue("{}"),
+				setRngSeed: vi.fn(),
+				changesCount: vi.fn().mockReturnValue(0),
+				changesJsonFrom: vi.fn().mockReturnValue("[]"),
+				clearChanges: vi.fn().mockReturnValue(true),
+				movingBlocksJson: vi.fn().mockReturnValue("[]"),
+				itemEntitiesJson: vi.fn().mockReturnValue('{"items":[],"minecarts":[]}'),
+				recordUpdates: vi.fn(),
+				clearUpdates: vi.fn(),
+				updatesHeatJson: vi.fn().mockReturnValue('{"phases":[],"ticks":[]}'),
+				updatesWaveJson: vi.fn().mockReturnValue("{}"),
+				recordTimeline: vi.fn(),
+				stopTimeline: vi.fn(),
+				timelineActivityJson: vi.fn().mockReturnValue('{"start":0,"end":0,"ticks":[]}'),
+				timelineCyclesJson: vi.fn().mockReturnValue('{"exact":null,"translated":null}'),
+				animationTimelineJson: vi.fn().mockReturnValue("{}"),
+				tickCount: vi.fn().mockReturnValue(0),
+			}),
+		},
+		Diff: { compute: vi.fn() },
+		Fingerprint: { compute: vi.fn() },
+		CircuitBuilder: { create: vi.fn() },
+		TypedCircuitExecutor: { fromInsign: vi.fn() },
+		ExecutionMode: { fixedTicks: vi.fn(), untilStable: vi.fn() },
+		IoType: { signedInt: vi.fn(), unsignedInt: vi.fn() },
+		LayoutFunction: { packed4: vi.fn() },
+		SortStrategy: { fromString: vi.fn() },
+	};
+});

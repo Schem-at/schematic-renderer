@@ -34,6 +34,7 @@ self.onmessage = (event: MessageEvent) => {
 	try {
 		switch (type) {
 			case "updatePalette":
+			case "appendPalette":
 				updatePalette(payload.paletteData);
 				break;
 			case "buildChunk":

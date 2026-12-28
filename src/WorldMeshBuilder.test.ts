@@ -2,12 +2,8 @@ import { describe, it, expect, vi } from "vitest";
 import * as THREE from "three";
 
 // Mock problematic imports BEFORE they are used/imported by other modules
-vi.mock("./wasm/minecraft_schematic_utils_bg.wasm", () => ({
-	default: "mock-utils-wasm",
-}));
 vi.mock("nucleation", () => ({
-	default: vi.fn().mockResolvedValue(undefined),
-	SchematicWrapper: class {},
+	Schematic: class {},
 }));
 vi.mock("./workers/MeshBuilder.worker?worker&inline", () => ({
 	default: class MockWorker {

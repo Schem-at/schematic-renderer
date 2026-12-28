@@ -1,6 +1,6 @@
 import { SchematicRenderer } from "../../../src/SchematicRenderer";
 import { SchematicRendererContext } from "../../../src/SchematicRendererContext";
-import { SchematicWrapper } from "nucleation";
+import { Diff, Fingerprint, Schematic } from "../../../src/nucleationExports";
 
 // --- DOM helpers ---------------------------------------------------------
 const byId = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -70,7 +70,7 @@ let changedVp: Viewport;
 let swappedVp: Viewport;
 
 // Replace whatever a viewport is showing with `wrapper` (or clear it).
-async function showSchematic(vp: Viewport, wrapper: SchematicWrapper | null, name: string) {
+async function showSchematic(vp: Viewport, wrapper: Schematic | null, name: string) {
 	await vp.ready;
 	await vp.renderer.schematicManager?.removeAllSchematics();
 	if (wrapper) {
@@ -80,8 +80,8 @@ async function showSchematic(vp: Viewport, wrapper: SchematicWrapper | null, nam
 
 // --- State ---------------------------------------------------------------
 const state: {
-	before: SchematicWrapper | null;
-	after: SchematicWrapper | null;
+	before: Schematic | null;
+	after: Schematic | null;
 	beforeName: string;
 	afterName: string;
 } = { before: null, after: null, beforeName: "", afterName: "" };
@@ -95,18 +95,18 @@ function updateMeta(side: "before" | "after") {
 		metaEl.style.display = "none";
 		return;
 	}
-	const dims = wrapper.get_dimensions();
-	const count = wrapper.get_block_count();
+	const dims = wrapper.dimensions();
+	const count = wrapper.blockCount();
 	let fp = "";
 	try {
-		fp = wrapper.fingerprint(presetSelect.value);
+		fp = Fingerprint.compute(wrapper, presetSelect.value);
 	} catch {
 		fp = "(n/a)";
 	}
 	metaEl.style.display = "flex";
 	metaEl.innerHTML =
 		`<span>${escapeHtml(name)}</span>` +
-		`<span>${dims[0]}×${dims[1]}×${dims[2]}</span>` +
+		`<span>${dims.x}×${dims.y}×${dims.z}</span>` +
 		`<span>${count} blocks</span>` +
 		`<span class="fp" title="${fp}">${fp.slice(0, 16)}…</span>`;
 }
@@ -115,8 +115,7 @@ async function handleFile(side: "before" | "after", file: File) {
 	setError("");
 	try {
 		const bytes = new Uint8Array(await file.arrayBuffer());
-		const wrapper = new SchematicWrapper();
-		wrapper.from_data(bytes);
+		const wrapper = Schematic.fromData(bytes as unknown as Array<number>);
 
 		if (side === "before") {
 			state.before = wrapper;
@@ -176,7 +175,7 @@ void init();
 // --- Diff ----------------------------------------------------------------
 async function renderDiffView(
 	vp: Viewport,
-	wrapper: SchematicWrapper,
+	wrapper: Schematic,
 	count: number,
 	emptyId: string,
 	name: string
@@ -195,9 +194,9 @@ async function runDiff() {
 	if (!state.before || !state.after) return;
 	setError("");
 
-	let diff;
+	let diff: Diff;
 	try {
-		diff = state.before.diff(state.after, presetSelect.value, {});
+		diff = Diff.compute(state.before, state.after, presetSelect.value);
 	} catch (err) {
 		setError(`diff failed: ${err}`);
 		return;
@@ -207,13 +206,13 @@ async function runDiff() {
 	const removed = diff.removed();
 	const changed = diff.changed();
 	const swapped = diff.swapped();
-	const addedCount = added.get_block_count();
-	const removedCount = removed.get_block_count();
-	const changedCount = changed.get_block_count();
-	const swappedCount = swapped.get_block_count();
+	const addedCount = added.blockCount();
+	const removedCount = removed.blockCount();
+	const changedCount = changed.blockCount();
+	const swappedCount = swapped.blockCount();
 
-	byId("stat-distance").textContent = String(diff.distance);
-	byId("stat-support").textContent = `${(diff.support * 100).toFixed(1)}%`;
+	byId("stat-distance").textContent = String(diff.distance());
+	byId("stat-support").textContent = `${(diff.support() * 100).toFixed(1)}%`;
 	byId("stat-added").textContent = String(addedCount);
 	byId("stat-removed").textContent = String(removedCount);
 	byId("stat-changed").textContent = String(changedCount);
@@ -226,9 +225,6 @@ async function runDiff() {
 	await renderDiffView(removedVp, removed, removedCount, "removed-empty", "removed");
 	await renderDiffView(changedVp, changed, changedCount, "changed-empty", "changed");
 	await renderDiffView(swappedVp, swapped, swappedCount, "swapped-empty", "swapped");
-
-	// DiffWrapper isn't held by any renderer — release its WASM memory.
-	diff.free?.();
 }
 
 // Re-run when the preset changes (also refreshes per-panel fingerprints).

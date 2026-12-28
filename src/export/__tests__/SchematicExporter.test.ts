@@ -3,8 +3,7 @@ import * as THREE from "three";
 
 // Mock all problematic imports
 vi.mock("nucleation", () => ({
-	default: vi.fn().mockResolvedValue(undefined),
-	SchematicWrapper: class {},
+	Schematic: class {},
 }));
 
 // Mock GLTFExporter

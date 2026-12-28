@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { SchematicRenderer } from "../SchematicRenderer";
-import { SchematicWrapper, initializeNucleationWasm } from "../nucleationExports";
+import { Diff, Schematic, initializeNucleationWasm } from "../nucleationExports";
+import { extractAllNonAirBlocks } from "../utils/nucleationHelpers";
 
 /**
  * DiffViewer shows the difference between two schematics on the REAL textured
@@ -192,12 +193,10 @@ export class DiffViewer {
 		await this.ready;
 		if (this.disposed) return this.stats;
 
-		const before = new SchematicWrapper();
-		before.from_data(beforeBytes);
-		const after = new SchematicWrapper();
-		after.from_data(afterBytes);
+		const before = Schematic.fromData(beforeBytes as unknown as Array<number>);
+		const after = Schematic.fromData(afterBytes as unknown as Array<number>);
 
-		const diff = (before as any).diff(after, preset, {});
+		const diff = Diff.compute(before, after, preset);
 		const addedSet = this.positionSet(diff.added());
 		const changedSet = this.positionSet(diff.changed());
 		const swappedSet = this.positionSet(diff.swapped());
@@ -211,12 +210,12 @@ export class DiffViewer {
 			swapped: [],
 			unchanged: [],
 		};
-		const afterPalette = after.get_palette();
-		for (const entry of after.blocks_indices()) {
-			const x = entry[0];
-			const y = entry[1];
-			const z = entry[2];
-			const name = this.paletteName(afterPalette, entry[3]);
+		const { palette: afterPalette, blocks: afterBlocks } = extractAllNonAirBlocks(after);
+		for (let i = 0; i < afterBlocks.length; i += 4) {
+			const x = afterBlocks[i];
+			const y = afterBlocks[i + 1];
+			const z = afterBlocks[i + 2];
+			const name = this.paletteName(afterPalette, afterBlocks[i + 3]);
 			if (name === null || INVISIBLE.has(name)) continue;
 			const key = x + "," + y + "," + z;
 			if (addedSet.has(key)) byState.added.push({ x, y, z });
@@ -225,15 +224,13 @@ export class DiffViewer {
 			else byState.unchanged.push({ x, y, z });
 		}
 
-		const distance = Number((diff as any).distance ?? 0);
-		const support = Number((diff as any).support ?? 0);
+		const distance = Number(diff.distance() ?? 0);
+		const support = Number(diff.support() ?? 0);
 
-		// Render the textured after build, then keep a clone of its wrapper alive
-		// for the renderer (loadSchematic consumes it). Free our local diff wrappers.
+		// Render the textured after build directly (Diff.compute borrows `after`, so no re-parse needed).
+		// Release the temporary local `before` schematic deterministically.
 		await this.renderer.schematicManager?.removeAllSchematics?.();
-		const afterForRender = new SchematicWrapper();
-		afterForRender.from_data(afterBytes);
-		await this.renderer.schematicManager?.loadSchematic("after", afterForRender);
+		await this.renderer.schematicManager?.loadSchematic("after", after);
 
 		const obj = this.renderer.schematicManager?.schematics?.get("after") as any;
 		this.baseGroup = obj?.group ?? null;
@@ -251,13 +248,7 @@ export class DiffViewer {
 		this.refreshOpacities();
 		this.renderer.cameraManager?.focusOnSchematics?.({ animationDuration: 0 });
 
-		[before, after, diff].forEach((w) => {
-			try {
-				(w as any).free?.();
-			} catch {
-				/* ignore */
-			}
-		});
+		before.clearContents();
 
 		this.stats = {
 			distance,
@@ -273,35 +264,27 @@ export class DiffViewer {
 		return this.stats;
 	}
 
-	private positionSet(wrapper: SchematicWrapper): Set<string> {
+	private positionSet(schematic: Schematic): Set<string> {
 		const set = new Set<string>();
-		const palette = wrapper.get_palette();
-		for (const entry of wrapper.blocks_indices()) {
-			const name = this.paletteName(palette, entry[3]);
+		const { palette, blocks } = extractAllNonAirBlocks(schematic);
+		for (let i = 0; i < blocks.length; i += 4) {
+			const name = this.paletteName(palette, blocks[i + 3]);
 			if (name === null || INVISIBLE.has(name)) continue;
-			set.add(entry[0] + "," + entry[1] + "," + entry[2]);
+			set.add(blocks[i] + "," + blocks[i + 1] + "," + blocks[i + 2]);
 		}
-		try {
-			(wrapper as any).free?.();
-		} catch {
-			/* ignore */
-		}
+		schematic.clearContents();
 		return set;
 	}
 
-	private voxels(wrapper: SchematicWrapper): Voxel[] {
+	private voxels(schematic: Schematic): Voxel[] {
 		const out: Voxel[] = [];
-		const palette = wrapper.get_palette();
-		for (const entry of wrapper.blocks_indices()) {
-			const name = this.paletteName(palette, entry[3]);
+		const { palette, blocks } = extractAllNonAirBlocks(schematic);
+		for (let i = 0; i < blocks.length; i += 4) {
+			const name = this.paletteName(palette, blocks[i + 3]);
 			if (name === null || INVISIBLE.has(name)) continue;
-			out.push({ x: entry[0], y: entry[1], z: entry[2] });
+			out.push({ x: blocks[i], y: blocks[i + 1], z: blocks[i + 2] });
 		}
-		try {
-			(wrapper as any).free?.();
-		} catch {
-			/* ignore */
-		}
+		schematic.clearContents();
 		return out;
 	}
 

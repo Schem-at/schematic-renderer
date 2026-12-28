@@ -2,19 +2,32 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import * as THREE from "three";
 
 // Mock all problematic imports before they are used
-vi.mock("../../wasm/minecraft_schematic_utils_bg.wasm", () => ({
-	default: "mock-utils-wasm",
-}));
-vi.mock("nucleation", () => ({
-	default: vi.fn().mockResolvedValue(undefined),
-	SchematicWrapper: class MockSchematicWrapper {
-		from_data = vi.fn();
-		get_dimensions = vi.fn().mockReturnValue([16, 16, 16]);
-		get_block = vi.fn();
-		set_block = vi.fn();
-		to_schematic = vi.fn();
-	},
-}));
+vi.mock("nucleation", () => {
+	class MockSchematic {
+		static create = vi.fn().mockImplementation(() => new MockSchematic());
+		static fromData = vi.fn().mockImplementation(() => new MockSchematic());
+		dimensions = vi.fn().mockReturnValue({ x: 16, y: 16, z: 16 });
+		tightDimensions = vi.fn().mockReturnValue({ x: 16, y: 16, z: 16 });
+		getBlockName = vi.fn().mockReturnValue("minecraft:air");
+		setBlock = vi.fn().mockReturnValue(true);
+		renderRegionsJson = vi.fn().mockReturnValue("[]");
+		regionBlockIndices = vi.fn().mockReturnValue(new Uint32Array(0));
+	}
+	return {
+		Schematic: MockSchematic,
+		SchematicRegions: { namesJson: vi.fn().mockReturnValue("[]"), get: vi.fn() },
+		DefinitionRegion: { fromBounds: vi.fn(), create: vi.fn() },
+		MchprsWorld: { create: vi.fn(), createWithOptions: vi.fn(), createWithCustomIo: vi.fn() },
+		Diff: { compute: vi.fn() },
+		Fingerprint: { compute: vi.fn() },
+		CircuitBuilder: { create: vi.fn() },
+		TypedCircuitExecutor: { fromInsign: vi.fn() },
+		ExecutionMode: { fixedTicks: vi.fn(), untilStable: vi.fn() },
+		IoType: { signedInt: vi.fn(), unsignedInt: vi.fn() },
+		LayoutFunction: { packed4: vi.fn() },
+		SortStrategy: { fromString: vi.fn() },
+	};
+});
 vi.mock("../../workers/MeshBuilder.worker?worker&inline", () => ({
 	default: class MockWorker {
 		postMessage() {}
@@ -68,7 +81,7 @@ vi.mock("../../performance/PerformanceMonitor", () => ({
 }));
 
 import { SchematicManager } from "../SchematicManager";
-import { SchematicWrapper } from "nucleation";
+import { Schematic } from "nucleation";
 
 describe("SchematicManager", () => {
 	let manager: SchematicManager;
@@ -143,8 +156,8 @@ describe("SchematicManager", () => {
 			expect(manager.schematicExists("test")).toBe(true);
 		});
 
-		it("should load schematic from SchematicWrapper", async () => {
-			const wrapper = new SchematicWrapper();
+		it("should load schematic from Schematic", async () => {
+			const wrapper = Schematic.create("test-wrapper");
 			await manager.loadSchematic("test-wrapper", wrapper);
 
 			expect(manager.schematicExists("test-wrapper")).toBe(true);

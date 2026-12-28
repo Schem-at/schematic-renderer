@@ -12,6 +12,7 @@ export type {
 export { KeyframeTrack } from "./camera/KeyframeTrack";
 export type { InterpolationMode, CameraKeyframe, KeyframeResult } from "./camera/KeyframeTrack";
 export { SimulationManager } from "./managers/SimulationManager";
+export { SimulationVisualsOverlay } from "./managers/highlight/SimulationVisualsOverlay";
 export { SimulationLogger } from "./utils/SimulationLogger";
 export { CustomIoHighlight } from "./managers/highlight/CustomIoHighlight";
 export { InsignManager } from "./managers/InsignManager";
@@ -40,7 +41,26 @@ export { ExportPanel } from "./ui/panels/ExportPanel";
 export { ResourcePackPanel } from "./ui/panels/ResourcePackPanel";
 export { PerformancePanel } from "./ui/panels/PerformancePanel";
 export { SchematicExporter } from "./export/SchematicExporter";
-export type { SimulationConfig, SimulationState, SyncMode } from "./managers/SimulationManager";
+export type {
+	SimulationConfig,
+	SimulationState,
+	SyncMode,
+	SettleModeName,
+	CustomIoState,
+	CustomIoCallback,
+	BlockStateChange,
+	TickBlockChange,
+	BlockDelta,
+	MovingBlockEntry,
+	SimulationItemEntity,
+	SimulationMinecartEntity,
+	SimulationEntitiesSnapshot,
+	UpdatesHeatCell,
+	UpdatesHeatReport,
+	BlockEntityAudit,
+	TimelineActivity,
+	ConductionTraceNode,
+} from "./managers/SimulationManager";
 export type {
 	SchematicRendererOptions,
 	KeyboardControlsOptions,

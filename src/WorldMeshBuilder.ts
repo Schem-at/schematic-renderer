@@ -22,6 +22,11 @@ import MeshBuilderWasmWorker from "./workers/MeshBuilderWasm.worker?worker&inlin
 import { GPUCapabilityManager } from "./gpu/GPUCapabilityManager";
 import { ComputeMeshBuilder } from "./gpu/ComputeMeshBuilder";
 import { getSharedMemoryPool, SharedMemoryPool } from "./workers/SharedMemoryManager";
+import {
+	extractAllNonAirBlocks,
+	getBlockNameSafe,
+	getBlockWithPropertiesSafe,
+} from "./utils/nucleationHelpers";
 
 export const INVISIBLE_BLOCKS = new Set([
 	"minecraft:air",
@@ -54,6 +59,7 @@ export class WorldMeshBuilder {
 	private schematicRenderer: SchematicRenderer;
 	private cubane: Cubane;
 	private paletteCache: PaletteCache | null = null;
+	private globalMaterialMap: Map<string, THREE.Material> = new Map();
 	private instancedRenderer: InstancedBlockRenderer | null = null;
 	private useInstancedRendering: boolean = false;
 
@@ -106,6 +112,8 @@ export class WorldMeshBuilder {
 		this.schematicRenderer = schematicRenderer;
 		// Check WASM option (enabled by default)
 		this.useWasmMeshBuilder = schematicRenderer.options.wasmMeshBuilderOptions?.enabled ?? true;
+		this.greedyMeshingEnabled =
+			schematicRenderer.options.wasmMeshBuilderOptions?.greedyMeshingEnabled ?? false;
 		// Check for custom maxWorkers setting
 		const configuredMaxWorkers = schematicRenderer.options.wasmMeshBuilderOptions?.maxWorkers;
 		if (configuredMaxWorkers && configuredMaxWorkers > 0) {
@@ -202,6 +210,9 @@ export class WorldMeshBuilder {
 				? new MeshBuilderWasmWorker()
 				: new MeshBuilderWorker();
 			worker.onmessage = (event: MessageEvent) => this.handleWorkerMessage(worker, event);
+			if (this.greedyMeshingEnabled && this.useWasmMeshBuilder) {
+				worker.postMessage({ type: "setGreedyMeshing", enabled: true });
+			}
 			this.workers.push(worker);
 			this.freeWorkers.push(worker);
 		}
@@ -474,6 +485,113 @@ export class WorldMeshBuilder {
 			});
 			this.paletteCache = null;
 		}
+		this.globalMaterialMap.clear();
+	}
+
+	/**
+	 * Incrementally compute and broadcast ONLY newly-appended palette entries
+	 * (`startIndex .. palette.length - 1`), avoiding a full Cubane re-evaluation and
+	 * full worker upload when live edits or simulation ticks introduce new block states.
+	 */
+	public async appendPaletteEntries(palette: any[], startIndex: number): Promise<void> {
+		if (!this.paletteCache?.isReady || startIndex <= 0) {
+			return this.precomputePaletteGeometries(palette);
+		}
+		if (startIndex >= palette.length) {
+			return;
+		}
+
+		const paletteBlockData = this.paletteCache.blockData;
+		const globalMaterials = this.paletteCache.globalMaterials;
+		const globalMaterialMap = this.globalMaterialMap;
+		const deltaGeometryData: any[] = [];
+
+		const processNewBlock = async (index: number) => {
+			const blockState = palette[index];
+			const blockString = this.createBlockStringFromPaletteEntry(blockState);
+			const biome = "plains";
+
+			try {
+				const cubaneObj = await this.cubane.getBlockMesh(blockString, biome, true);
+				const extractedGeometries = cubaneObj
+					? this.extractAllMeshData(cubaneObj)
+					: this.extractAllMeshData(this.createFallbackObject3D(blockString));
+
+				const materialGroups: PaletteMaterialGroup[] = [];
+				const geometryData: any[] = [];
+
+				for (const { geometry, material } of extractedGeometries) {
+					if (geometry.attributes.position.count === 0) continue;
+
+					const sharedMaterial = MaterialRegistry.getMaterial(material);
+					const materialKey = sharedMaterial.uuid;
+
+					let globalMaterial = globalMaterialMap.get(materialKey);
+					if (!globalMaterial) {
+						globalMaterial = sharedMaterial;
+						globalMaterialMap.set(materialKey, globalMaterial);
+						globalMaterials.push(globalMaterial);
+					}
+
+					const materialIndex = globalMaterials.indexOf(globalMaterial);
+
+					materialGroups.push({
+						material: globalMaterial,
+						baseGeometry: geometry,
+						positions: [],
+						materialIndex,
+					});
+
+					geometryData.push({
+						positions: geometry.attributes.position.array,
+						normals: geometry.attributes.normal?.array,
+						uvs: geometry.attributes.uv?.array,
+						indices: geometry.index?.array || null,
+						materialIndex,
+					});
+				}
+
+				const category = this.getBlockCategory(blockState.name, blockState.properties);
+				paletteBlockData[index] = {
+					blockName: blockState.name,
+					materialGroups,
+					category,
+				};
+
+				if (geometryData.length > 0) {
+					const occlusionFlags = await this.computeOcclusionFlags(blockString, category);
+					deltaGeometryData.push({
+						index,
+						category,
+						occlusionFlags,
+						isCubic: occlusionFlags === 63,
+						geometries: geometryData,
+					});
+				}
+			} catch (error) {
+				console.warn(`Error processing appended palette index ${index}:`, error);
+			}
+		};
+
+		const tasks: Promise<void>[] = [];
+		for (let idx = startIndex; idx < palette.length; idx++) {
+			tasks.push(processNewBlock(idx));
+		}
+		await Promise.all(tasks);
+
+		this.paletteCache.palette = palette;
+
+		if (this.useGPUCompute && this.computeMeshBuilder) {
+			await this.computeMeshBuilder.uploadPaletteData(this.paletteCache);
+		} else if (deltaGeometryData.length > 0) {
+			this.workers.forEach((worker) => {
+				worker.postMessage({
+					type: "appendPalette",
+					paletteData: deltaGeometryData,
+					meshContextId: this.meshContextId,
+				});
+			});
+		}
 	}
 
 	public async precomputePaletteGeometries(palette: any[]): Promise<void> {
@@ -519,7 +637,8 @@ export class WorldMeshBuilder {
 		}
 
 		const paletteBlockData: PaletteBlockData[] = new Array(palette.length);
-		const globalMaterialMap = new Map<string, THREE.Material>();
+		this.globalMaterialMap.clear();
+		const globalMaterialMap = this.globalMaterialMap;
 		const globalMaterials: THREE.Material[] = [];
 		const paletteGeometryData: any[] = [];
 
@@ -1201,12 +1320,11 @@ export class WorldMeshBuilder {
 			let name: string | undefined;
 			const props: Record<string, string> = {};
 			try {
-				const bs = wrapper.get_block_with_properties(pos[0], pos[1], pos[2]);
+				const bs = getBlockWithPropertiesSafe(wrapper, pos[0], pos[1], pos[2]);
 				if (bs) {
-					name = bs.name();
-					const p = bs.properties();
-					if (p && typeof p === "object") {
-						for (const [k, v] of Object.entries(p)) props[k] = String(v);
+					name = bs.name;
+					for (const [k, v] of Object.entries(bs.properties)) {
+						props[k] = String(v);
 					}
 				}
 			} catch {
@@ -1337,7 +1455,12 @@ export class WorldMeshBuilder {
 					}
 				}
 
-				const blockName = schematicObject.schematicWrapper.get_block(pos[0], pos[1], pos[2]);
+				const blockName = getBlockNameSafe(
+					schematicObject.schematicWrapper,
+					pos[0],
+					pos[1],
+					pos[2]
+				);
 
 				if (
 					// Signs are handled by the mode-independent buildSignMeshes pass.
@@ -1386,7 +1509,12 @@ export class WorldMeshBuilder {
 				if (chunkEntities && chunkEntities.length > 0) {
 					for (const entity of chunkEntities) {
 						const pos = entity.position;
-						const blockName = schematicObject.schematicWrapper.get_block(pos[0], pos[1], pos[2]);
+						const blockName = getBlockNameSafe(
+							schematicObject.schematicWrapper,
+							pos[0],
+							pos[1],
+							pos[2]
+						);
 
 						if (
 							// Signs are handled by the mode-independent buildSignMeshes pass.
@@ -1863,14 +1991,16 @@ export class WorldMeshBuilder {
 		}
 	}
 
-	public async renderSchematicInstanced(schematicObject: SchematicObject): Promise<void> {
+	public async renderSchematicInstanced(
+		schematicObject: SchematicObject,
+		preExtractedBlocks?: Int32Array
+	): Promise<void> {
 		if (!this.useInstancedRendering || !this.instancedRenderer) {
 			throw new Error("Instanced rendering not enabled. Call enableInstancedRendering() first.");
 		}
 
-		const schematic = schematicObject.schematicWrapper;
-
-		const allBlockIndices = schematic.blocks_indices();
+		const flatBlocks =
+			preExtractedBlocks ?? extractAllNonAirBlocks(schematicObject.schematicWrapper).blocks;
 
 		const allBlocks: Array<{
 			x: number;
@@ -1879,8 +2009,11 @@ export class WorldMeshBuilder {
 			paletteIndex: number;
 		}> = [];
 
-		for (const blockData of allBlockIndices) {
-			const [x, y, z, paletteIndex] = blockData;
+		for (let i = 0; i < flatBlocks.length; i += 4) {
+			const x = flatBlocks[i];
+			const y = flatBlocks[i + 1];
+			const z = flatBlocks[i + 2];
+			const paletteIndex = flatBlocks[i + 3];
 
 			const renderingBounds = schematicObject.renderingBounds;
 			if (renderingBounds?.enabled) {

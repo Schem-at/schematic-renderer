@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import { SchematicObject } from "./SchematicObject";
-import { SchematicWrapper } from "nucleation"; // Adjust the import path
+import { Schematic } from "../nucleationExports";
+import { getDimensionsTuple, isSchematicInstance } from "../utils/nucleationHelpers";
 import { WorldMeshBuilder } from "../WorldMeshBuilder"; // Adjust the import path
 import { EventEmitter } from "events";
 import { SceneManager } from "./SceneManager"; // Adjust the import path
@@ -72,25 +73,13 @@ export class SchematicManager {
 		});
 	}
 
-	private isSchematicWrapper(obj: any): obj is SchematicWrapper {
-		// Duck typing: check for SchematicWrapper-specific methods/properties
-		return (
-			obj &&
-			typeof obj === "object" &&
-			(typeof obj.to_schematic === "function" ||
-				typeof obj.from_data === "function" ||
-				typeof obj.get_block === "function" ||
-				typeof obj.set_block === "function" ||
-				(typeof obj.__wbg_ptr === "number" && obj.__wbg_ptr > 0) ||
-				(obj.constructor &&
-					obj.constructor.name &&
-					obj.constructor.name.includes("SchematicWrapper")))
-		);
+	private isSchematicWrapper(obj: any): obj is Schematic {
+		return isSchematicInstance(obj);
 	}
 
 	public async loadSchematic(
 		name: string,
-		schematicData: ArrayBuffer | SchematicWrapper,
+		schematicData: ArrayBuffer | Schematic,
 		properties?: Partial<{
 			position: THREE.Vector3 | number[];
 			rotation: THREE.Euler | number[];
@@ -113,15 +102,16 @@ export class SchematicManager {
 			progress: 0,
 			message: "Parsing schematic data...",
 		});
-		let schematicWrapper: SchematicWrapper;
+		let schematicWrapper: Schematic;
 		if (schematicData instanceof ArrayBuffer) {
-			schematicWrapper = new SchematicWrapper();
-			schematicWrapper.from_data(new Uint8Array(schematicData));
+			schematicWrapper = Schematic.fromData(
+				new Uint8Array(schematicData) as unknown as Array<number>
+			);
 		} else if (this.isSchematicWrapper(schematicData)) {
-			schematicWrapper = schematicData as SchematicWrapper;
+			schematicWrapper = schematicData;
 		} else {
 			throw new Error(
-				`Invalid schematic data type. Expected ArrayBuffer or SchematicWrapper. Found: ${typeof schematicData}. Object: ${JSON.stringify(
+				`Invalid schematic data type. Expected ArrayBuffer or Schematic. Found: ${typeof schematicData}. Object: ${JSON.stringify(
 					Object.getOwnPropertyNames(schematicData)
 				)}`
 			);
@@ -412,6 +402,9 @@ export class SchematicManager {
 			// Remove from map first to prevent any new operations on this schematic
 			this.schematics.delete(name);
 
+			// Stop property watcher timers and release internal schematic caches
+			schematicObject.dispose?.();
+
 			// Get meshes - if this fails, at least the schematic is removed from the map
 			const meshes = await schematicObject.getMeshes();
 			console.log("Before removal - scene children:", this.sceneManager.scene.children.length);
@@ -538,7 +531,7 @@ export class SchematicManager {
 		const maxDimensions = new THREE.Vector3();
 		const schematics = this.getAllSchematics();
 		for (const schematic of schematics) {
-			const dimensions = schematic.schematicWrapper.get_dimensions();
+			const dimensions = getDimensionsTuple(schematic.schematicWrapper);
 			maxDimensions.max(new THREE.Vector3(dimensions[0], dimensions[1], dimensions[2]));
 		}
 		return maxDimensions;
@@ -557,7 +550,7 @@ export class SchematicManager {
 			const tightDimensions = schematic.getTightDimensions();
 			// Fall back to allocated dimensions if tight bounds are empty (no blocks)
 			if (tightDimensions[0] === 0 && tightDimensions[1] === 0 && tightDimensions[2] === 0) {
-				const dimensions = schematic.schematicWrapper.get_dimensions();
+				const dimensions = getDimensionsTuple(schematic.schematicWrapper);
 				maxDimensions.max(new THREE.Vector3(dimensions[0], dimensions[1], dimensions[2]));
 			} else {
 				maxDimensions.max(
@@ -630,7 +623,7 @@ export class SchematicManager {
 			position: THREE.Vector3 | number[];
 		}>
 	): SchematicObject {
-		const schematicWrapper = new SchematicWrapper();
+		const schematicWrapper = Schematic.create(name);
 		const schematicObject = new SchematicObject(
 			this.schematicRenderer,
 			name,

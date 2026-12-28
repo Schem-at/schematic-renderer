@@ -36,6 +36,7 @@ export default defineConfig({
   publicDir: '../public',
   build: {
     outDir: '../../dist',
+    copyPublicDir: false,
     lib: {
       entry: path.resolve(__dirname, 'src/index.ts'),
       name: 'SchematicRenderer',
@@ -63,7 +64,7 @@ export default defineConfig({
     'global': 'globalThis',
   },
   optimizeDeps: {
-    exclude: ['nucleation', '@wasm/minecraft_schematic_utils', '@ffmpeg/ffmpeg', '@ffmpeg/util'],
+    exclude: ['nucleation', '@ffmpeg/ffmpeg', '@ffmpeg/util'],
   },
   worker: {
     format: 'es',

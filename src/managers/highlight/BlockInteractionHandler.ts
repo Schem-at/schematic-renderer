@@ -1,7 +1,8 @@
 // BlockInteractionHandler.ts
 import * as THREE from "three";
 import { EventEmitter } from "events";
-import { SchematicWrapper } from "nucleation";
+import { Schematic } from "../../nucleationExports";
+import { getBlockWithPropertiesSafe } from "../../utils/nucleationHelpers";
 import { SchematicManager } from "../SchematicManager";
 import { SimulationManager } from "../SimulationManager";
 
@@ -45,30 +46,33 @@ export class BlockInteractionHandler {
 		}
 
 		// Get the block at the position
-		const block = schematic.get_block_with_properties(
+		const block = getBlockWithPropertiesSafe(
+			schematic,
 			interactionPosition.x,
 			interactionPosition.y,
 			interactionPosition.z
 		);
-
-		// console.log("  Block found:", block ? block.name() : "NONE");
 
 		if (!block) {
 			console.warn("  No block found at the interacted position.");
 			return;
 		}
 
-		const blockName = block.name();
+		const blockName = block.name;
 
 		// Check if the block is interactive
-		if (blockName === "minecraft:lever") {
-			// If simulation is enabled, use it; otherwise fall back to manual toggle
+		if (
+			blockName === "minecraft:lever" ||
+			blockName.includes("button") ||
+			blockName === "minecraft:note_block"
+		) {
+			// If simulation is enabled, use it; otherwise fall back to manual lever toggle
 			if (this.simulationManager && this.simulationManager.isSimulationActive()) {
 				this.handleSimulatedInteraction(schematicObject, interactionPosition);
-			} else {
+			} else if (blockName === "minecraft:lever") {
 				await this.toggleLever(schematic, block, interactionPosition);
-				// Rebuild the full mesh since chunk rebuild doesn't work
-				await schematicObject.rebuildMesh();
+				// Incrementally rebuild only the affected chunk
+				await schematicObject.rebuildChunkAtPosition(interactionPosition);
 			}
 		} else {
 			console.log(`  ℹ Block ${blockName} is not interactive`);
@@ -90,25 +94,22 @@ export class BlockInteractionHandler {
 			return;
 		}
 
-		// Validation to debug "get_all_palettes" error
-		if (typeof updatedSchematic.get_all_palettes !== "function") {
-			console.warn(
-				"Updated schematic missing get_all_palettes function. Available keys:",
-				Object.keys(Object.getPrototypeOf(updatedSchematic) || updatedSchematic)
-			);
-		}
-
-		// Replace the schematic wrapper with the updated one
+		// Replace the schematic wrapper with the updated snapshot.
+		// In synced mode, `simulationDeltas` already patched only the dirty chunks incrementally.
 		schematicObject.schematicWrapper = updatedSchematic;
-
-		// Rebuild the mesh to show the change
-		await schematicObject.rebuildMesh();
+		if (this.simulationManager.getState().syncMode !== "synced") {
+			await schematicObject.rebuildMesh();
+		}
 	}
 
-	private async toggleLever(schematic: SchematicWrapper, block: any, position: THREE.Vector3) {
+	private async toggleLever(
+		schematic: Schematic,
+		block: { name: string; properties: Record<string, string> },
+		position: THREE.Vector3
+	) {
 		// Get the current 'powered' state of the lever
-		const properties = block.properties();
-		const blockName = block.name();
+		const properties = block.properties;
+		const blockName = block.name;
 
 		console.log("  Before toggle:", blockName, properties);
 
@@ -130,12 +131,12 @@ export class BlockInteractionHandler {
 		console.log("  After toggle:", blockName, newProperties);
 
 		// Update the block in the schematic
-		schematic.set_block_with_properties(
+		schematic.setBlockWithProperties(
 			position.x,
 			position.y,
 			position.z,
 			blockName,
-			newProperties
+			JSON.stringify(newProperties)
 		);
 
 		console.log(
