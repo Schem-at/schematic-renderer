@@ -60,7 +60,6 @@ export default defineConfig({
     wasm(),
   ],
   define: {
-    'process.env': {},
     'global': 'globalThis',
   },
   optimizeDeps: {

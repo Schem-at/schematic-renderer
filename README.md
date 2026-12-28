@@ -2,7 +2,9 @@
 
 A powerful, high-performance 3D rendering library for Minecraft schematics (.schematic, .schem, .litematic), built with Three.js and Rust/WASM.
 
-![Schematic Renderer Demo](./preview.gif)
+![Schematic Renderer Demo](./docs/media/hero.gif)
+
+_930,934-block schematic rendered in real time with WASM worker meshing, HDRI daylight, SSAO, and SMAA._
 
 ## Features
 
@@ -339,7 +341,9 @@ schematic.bounds.reset();
 
 ### Camera Modes
 
-Switch between different camera presets, including isometric view:
+Switch between different camera presets, including isometric view, tilt-shift, and interactive slicing:
+
+![Camera Modes & Slicing](./docs/media/modes-strip.png)
 
 ```javascript
 // Switch to isometric mode
@@ -731,6 +735,8 @@ Built-in redstone, piston, and entity simulation is powered by Nucleation's vani
 delta streaming (`changesJsonFrom`), patching only the dirty 16³ chunks while rendering
 smooth 60 FPS moving piston strokes and live item/minecart entities via `SimulationVisualsOverlay`.
 
+![Live mc-tick Simulation & Update Heatmap](./docs/media/simulation-mctick.gif)
+
 ### Quick Start
 
 ```javascript
@@ -802,6 +808,8 @@ block state), and **swapped** (different block type). Each bucket comes back as 
 ### Using `DiffViewer`
 
 For an interactive textured diff with cutaway/slab clipping and before/after crossfade:
+
+![DiffViewer Cutaway Showcase](./docs/media/diff-viewer.gif)
 
 ```javascript
 import { DiffViewer } from "schematic-renderer";
